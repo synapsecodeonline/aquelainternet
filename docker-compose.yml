@@ -16,10 +16,10 @@ services:
     networks: [apps]
     labels:
       - traefik.enable=true
-      - traefik.http.routers.aquela.rule=Host(`aquela.agitaweb.tech`)
-      - traefik.http.routers.aquela.entrypoints=websecure
-      - traefik.http.routers.aquela.tls.certresolver=letsencrypt
-      - traefik.http.services.aquela.loadbalancer.server.port=3000
+      - traefik.http.routers.aquelainternet.rule=Host(`aquelainternet.agitaweb.tech`) || Host(`aquela.agitaweb.tech`)
+      - traefik.http.routers.aquelainternet.entrypoints=websecure
+      - traefik.http.routers.aquelainternet.tls.certresolver=letsencrypt
+      - traefik.http.services.aquelainternet.loadbalancer.server.port=3000
 
 networks:
   apps:

@@ -5,7 +5,7 @@ Google, UOL, Globo, Wikipedia e mais — renderizados do acervo real do
 [Wayback Machine](https://web.archive.org) (Internet Archive), sem nenhuma
 interface do Wayback visível.
 
-- 🌐 Produção: **https://aquela.agitaweb.tech** (VPS Hostinger + Docker +
+- 🌐 Produção: **https://aquelainternet.agitaweb.tech** (VPS Hostinger + Docker +
   Traefik/Let's Encrypt — migrou do Vercel+ngrok+Supabase em 09/12/2026)
 - 📦 Código: https://github.com/synapsecodeonline/aquelainternet
 
@@ -265,7 +265,7 @@ npm run dev            # http://localhost:3000
 ```
 
 Produção: container Docker standalone na VPS (`docker compose up -d --build`),
-atrás do Traefik em `aquela.agitaweb.tech`.
+atrás do Traefik em `aquelainternet.agitaweb.tech`.
 
 > Nota: o build standalone **não** copia `.next/static` nem `public`
 > automaticamente — sem esses dois `cp`, o site sobe sem CSS/JS.
@@ -283,7 +283,7 @@ A imagem é Next.js standalone multi-stage (`node:20-alpine`, non-root).
 | Variável | Obrigatória | Descrição |
 |---|---|---|
 | `SNAPSHOT_DB_PATH` | não | Caminho do JSON de cache (default `./data/snapshots.json`; em prod `/app/data/...` no volume) |
-| `NEXT_PUBLIC_SITE_URL` | não | URL pública do site (og:image, canonical, UA). Em prod: `https://aquela.agitaweb.tech` |
+| `NEXT_PUBLIC_SITE_URL` | não | URL pública do site (og:image, canonical, UA). Em prod: `https://aquelainternet.agitaweb.tech` |
 | `CRON_SECRET` | não | Secret do `/api/cron/daily` (crontab do VPS faz curl com Bearer) |
 | `IG_ACCESS_TOKEN` | não | Token Graph API — modo post direto do endpoint |
 | `IG_USER_ID` | não | ID da conta Instagram Business (idem) |
@@ -330,7 +330,7 @@ contrário, a automação externa cuida da publicação.
 
 - **VPS Hostinger** (`187.127.8.18`, Docker + Traefik/Let's Encrypt):
   `docker compose up -d --build` em `/opt/aquelainternet` rebuilda e sobe;
-  Traefik emite/renova SSL para `aquela.agitaweb.tech` automaticamente.
+  Traefik emite/renova SSL para `aquelainternet.agitaweb.tech` automaticamente.
 - Código-fonte: `docker-compose.yml` + `Dockerfile` (Next.js standalone,
   `node:20-alpine`, non-root) — `NEXT_PUBLIC_SITE_URL` é build arg.
 - Cache: volume `aquela-data` em `/app/data` (`SNAPSHOT_DB_PATH`).
@@ -350,7 +350,7 @@ Verificações manuais úteis:
 
 ```bash
 # produção
-SITE="https://aquela.agitaweb.tech"
+SITE="https://aquelainternet.agitaweb.tech"
 curl "$SITE/api/day?date=2014-07-07"
 curl -o card.png "$SITE/2014-07-07/card"        # story 1080×1920
 curl -o feed.png "$SITE/2014-07-07/card?format=feed"  # feed 1200×630
@@ -423,7 +423,7 @@ prompt-*.md             especificação original do projeto (raiz)
   proxies públicos na descoberta
 - [x] `/api/frame` com streaming progressivo (cards renderizam antes do
   download completar)
-- [x] ~~Domínio próprio~~ — `aquela.agitaweb.tech` na VPS (subdomínio do
+- [x] ~~Domínio próprio~~ — `aquelainternet.agitaweb.tech` na VPS (subdomínio do
   agitaweb.tech; `aquelainternet.com` próprio fica como ideia futura)
 - [x] Automação diária via `/api/cron/daily?dry=1` (JSON pronto p/ postar)
 - [ ] Credenciais do Instagram (`IG_ACCESS_TOKEN` + `IG_USER_ID`) → ativar posts
