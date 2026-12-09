@@ -2,7 +2,50 @@ import { SITE_URL } from "@/lib/site";
 
 const UA = `AquelaInternet/1.0 (+${SITE_URL}; contato@aquelainternet.com)`;
 const TIMEOUT_MS = 8000;
-const DELAY_MS = 500;
+const DELAY_MS = 300;
+
+// Cache em memória para respostas do CDX API — evita rate limit do archive.org
+// (globalThis persiste entre requests no mesmo processo)
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24h
+interface CacheEntry {
+  ts: number;
+  value: unknown;
+}
+const globalCache = ((globalThis as Record<string, unknown>).__cdxCache ??= new Map<string, CacheEntry>()) as Map<string, CacheEntry>;
+
+function getCacheKey(url: string): string {
+  // Hash simples (djb2) — funciona em Node e browser
+  let hash = 5381;
+  for (let i = 0; i < url.length; i++) {
+    hash = ((hash << 5) + hash) + url.charCodeAt(i);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function getCached<T>(key: string): T | undefined {
+  const entry = globalCache.get(key);
+  if (!entry || Date.now() - entry.ts > CACHE_TTL_MS) return undefined;
+  return entry.value as T;
+}
+
+function setCached<T>(key: string, value: T): void {
+  globalCache.set(key, { ts: Date.now(), value });
+  // Limpa entradas antigas se o cache crescer muito
+  if (globalCache.size > 1000) {
+    const now = Date.now();
+    globalCache.forEach((v, k) => {
+      if (now - v.ts > CACHE_TTL_MS) globalCache.delete(k);
+    });
+  }
+}
+
+// Proxies públicos como fallback quando archive.org recusa conexão direta
+// (rate limit, conn refused). Testados em ordem de confiabilidade.
+const PROXIES = [
+  (url: string) => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
+  (url: string) => `https://corsproxy.io/?url=${encodeURIComponent(url)}`,
+  (url: string) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
+];
 
 let lastCall = 0;
 
@@ -18,16 +61,33 @@ async function throttle() {
   lastCall = Date.now();
 }
 
-async function fetchWithTimeout(url: string, init?: RequestInit): Promise<Response | null> {
-  // O archive.org responde 429/503 quando limita (IPs de saída serverless
-  // são compartilhados e muito requisitados). Retry com backoff evita que
-  // uma rajada de consultas vire "sem captura" em massa.
-  for (let attempt = 0; attempt < 3; attempt++) {
-    await throttle();
+async function fetchDirect(url: string, init?: RequestInit): Promise<Response | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        "User-Agent": UA,
+        ...(init?.headers ?? {}),
+      },
+    });
+    return res;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchViaProxy(url: string, init?: RequestInit): Promise<Response | null> {
+  for (const proxyFn of PROXIES) {
+    const proxyUrl = proxyFn(url);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS * 2); // proxies podem ser mais lentos
     try {
-      const res = await fetch(url, {
+      const res = await fetch(proxyUrl, {
         ...init,
         signal: controller.signal,
         headers: {
@@ -35,17 +95,70 @@ async function fetchWithTimeout(url: string, init?: RequestInit): Promise<Respon
           ...(init?.headers ?? {}),
         },
       });
-      if (res.ok || (res.status !== 429 && res.status < 500)) return res;
-      // 429/5xx → espera e tenta de novo
-      await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+      if (res.ok) return res;
     } catch {
-      if (attempt === 2) return null;
-      await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+      // tenta próximo proxy
     } finally {
       clearTimeout(timer);
     }
   }
   return null;
+}
+
+async function fetchWithTimeout(url: string, init?: RequestInit): Promise<Response | null> {
+  // O archive.org responde 429/503 quando limita (IPs de saída serverless
+  // são compartilhados e muito requisitados). Retry com backoff evita que
+  // uma rajada de consultas vire "sem captura" em massa.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await throttle();
+    
+    // Tenta direto primeiro
+    let res = await fetchDirect(url, init);
+    if (res && (res.ok || (res.status !== 429 && res.status < 500))) {
+      return res;
+    }
+    
+    // Se falhou (conn refused, timeout, 429/5xx), tenta via proxy
+    res = await fetchViaProxy(url, init);
+    if (res && res.ok) {
+      return res;
+    }
+    
+    // Ambos falharam → espera e tenta de novo
+    if (attempt < 2) {
+      await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+    }
+  }
+  return null;
+}
+
+/** Fallback: arquivo.pt (arquivo web português) quando archive.org falha.
+ *  API similar mas retorna formato diferente — converte para CdxHit. */
+async function fetchArquivoPt(host: string, date: string, limit: number): Promise<CdxHit[]> {
+  try {
+    const api = `https://arquivo.pt/textsearch?versionHistory=${encodeURIComponent(host)}&maxItems=${limit}`;
+    const res = await fetch(api, {
+      headers: { "User-Agent": UA },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) return [];
+    const data = await res.json().catch(() => null);
+    if (!data?.response_items) return [];
+    
+    const targetDate = date.replace(/-/g, "");
+    return data.response_items
+      .filter((item: { tstamp?: string }) => item.tstamp?.startsWith(targetDate.slice(0, 6))) // mesmo mês
+      .map((item: { tstamp: string; originalURL: string; digest?: string; linkToArchive?: string }) => ({
+        timestamp: item.tstamp,
+        original: item.originalURL,
+        status: "200",
+        digest: item.digest ?? "",
+        snapshotUrl: item.linkToArchive ?? `https://arquivo.pt/wayback/${item.tstamp}/${item.originalURL}`,
+      }))
+      .slice(0, limit);
+  } catch {
+    return [];
+  }
 }
 
 function formatDate(d: Date): string {
@@ -99,15 +212,22 @@ export async function cdxSearch(
   to.setUTCDate(to.getUTCDate() + 30);
 
   const api =
-    `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(host)}` +
+    `http://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(host)}` +
     `&output=json&fl=timestamp,original,statuscode,digest` +
     `&filter=statuscode:200` +
     `&from=${formatDate(from)}&to=${formatDate(to)}&limit=${limit}`;
 
+  // Verifica cache primeiro
+  const cacheKey = getCacheKey(api);
+  const cached = getCached<CdxHit[]>(cacheKey);
+  if (cached) return cached;
+
   const res = await fetchWithTimeout(api);
   if (!res || !res.ok) return [];
   const rows: unknown = await res.json().catch(() => null);
-  return parseCdxRows(rows);
+  const hits = parseCdxRows(rows);
+  setCached(cacheKey, hits);
+  return hits;
 }
 
 /**
@@ -122,14 +242,21 @@ export async function cdxExactDay(
 ): Promise<CdxHit[]> {
   const d = date.replace(/-/g, "");
   const api =
-    `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(host)}` +
+    `http://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(host)}` +
     `&output=json&fl=timestamp,original,statuscode,digest` +
     `&filter=statuscode:200&from=${d}&to=${d}&limit=${limit}`;
+
+  // Verifica cache primeiro
+  const cacheKey = getCacheKey(api);
+  const cached = getCached<CdxHit[]>(cacheKey);
+  if (cached) return cached;
 
   const res = await fetchWithTimeout(api);
   if (!res || !res.ok) return [];
   const rows: unknown = await res.json().catch(() => null);
-  return parseCdxRows(rows);
+  const hits = parseCdxRows(rows);
+  setCached(cacheKey, hits);
+  return hits;
 }
 
 /**
@@ -143,22 +270,47 @@ export async function findSnapshot(
 ): Promise<WaybackSnapshot | null> {
   const d = date.replace(/-/g, "");
   const api =
-    `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(url)}` +
+    `http://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(url)}` +
     `&output=json&fl=timestamp,original,statuscode` +
     `&filter=statuscode:200&from=${d}&to=${d}&limit=3`;
 
+  // Verifica cache primeiro
+  const cacheKey = getCacheKey(api);
+  const cached = getCached<WaybackSnapshot | null>(cacheKey);
+  if (cached !== undefined) return cached;
+
   const res = await fetchWithTimeout(api);
-  if (!res || !res.ok) return null;
-  const rows: unknown = await res.json().catch(() => null);
-  if (!Array.isArray(rows) || rows.length < 2) return null;
+  const rows: unknown = res && res.ok ? await res.json().catch(() => null) : null;
+  
+  // Se archive.org falhou, tenta arquivo.pt
+  if (!rows || !Array.isArray(rows) || rows.length < 2) {
+    const host = normalizeHost(url);
+    if (host) {
+      const arquivoHits = await fetchArquivoPt(host, date, 5);
+      const exactHit = arquivoHits.find(h => h.timestamp.startsWith(d));
+      if (exactHit) {
+        const snap: WaybackSnapshot = {
+          snapshotUrl: exactHit.snapshotUrl,
+          timestamp: exactHit.timestamp,
+          status: exactHit.status,
+        };
+        setCached(cacheKey, snap);
+        return snap;
+      }
+    }
+    // Não cacheia null — falha transitória não pode envenenar por 24h
+    return null;
+  }
 
   const [ts, original, statuscode] = rows[1] as string[];
   if (!ts || !original) return null;
-  return {
+  const snap: WaybackSnapshot = {
     snapshotUrl: `https://web.archive.org/web/${ts}/${original}`,
     timestamp: ts,
     status: String(statuscode ?? "200"),
   };
+  setCached(cacheKey, snap);
+  return snap;
 }
 
 /**
@@ -173,8 +325,12 @@ export function iframeUrl(snapshotUrl: string): string {
  * URL do HTML bruto original (sem toolbar do Wayback), para parsing.
  */
 export function rawHtmlUrl(snapshot: WaybackSnapshot, originalUrl?: string): string {
+  // arquivo.pt não tem o modificador id_ — a URL wayback já devolve o HTML arquivado
+  if (snapshot.snapshotUrl.includes("arquivo.pt")) {
+    return snapshot.snapshotUrl;
+  }
   const target = originalUrl ?? snapshot.snapshotUrl.replace(/^https?:\/\/web\.archive\.org\/web\/\d+\/?/, "");
-  return `https://web.archive.org/web/${snapshot.timestamp}id_/${target}`;
+  return `http://web.archive.org/web/${snapshot.timestamp}id_/${target}`;
 }
 
 /** Quanto do HTML basta para manchetes + detecção de página parked/erro.
@@ -224,11 +380,21 @@ export async function fetchRawHtml(
   originalUrl?: string
 ): Promise<string | null> {
   const url = rawHtmlUrl(snapshot, originalUrl);
+  
+  // Cache do HTML (primeiros 300KB) — snapshots são imutáveis
+  const cacheKey = getCacheKey(`html:${url}`);
+  const cached = getCached<string | null>(cacheKey);
+  if (cached !== undefined) return cached;
+  
   const res = await fetchWithTimeout(url);
   if (!res || !res.ok) return null;
   // Lê só o início do documento — páginas arquivadas podem ter MBs e só
   // precisamos do <head>/início do <body> para validar e extrair manchete.
-  if (!res.body) return res.text().catch(() => null);
+  if (!res.body) {
+    const text = await res.text().catch(() => null);
+    if (text) setCached(cacheKey, text);
+    return text;
+  }
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -245,7 +411,9 @@ export async function fetchRawHtml(
     reader.cancel().catch(() => {});
   }
   if (total === 0) return null;
-  return decodeHtmlBytes(concatBytes(chunks, total)) || null;
+  const html = decodeHtmlBytes(concatBytes(chunks, total)) || null;
+  if (html) setCached(cacheKey, html);
+  return html;
 }
 
 /**
