@@ -8,7 +8,7 @@ import {
   isJunkPage,
   findSnapshot,
 } from "./wayback";
-import { setFrame } from "./frame-store";
+import { getFrame, setFrame } from "./frame-store";
 import { extractCardHeadline } from "./parse-headline";
 import type { DayResult, SnapshotRecord } from "@/types";
 
@@ -55,14 +55,19 @@ async function fetchFromWayback(site: SiteEntry, date: string): Promise<Snapshot
   // Uma request `if_` entrega o HTML completo: extrai manchete/junk E
   // já aquece o cache de frames — o iframe do card não refaz fetch
   // upstream (archive.org limita IPs de datacenter; cada request conta).
-  const frame = await fetchFrameHtml(snap).catch(() => null);
-  let html: string | null;
-  if (frame) {
-    setFrame(new URL(iframeUrl(snap.snapshotUrl)).toString(), frame.body, frame.contentType);
-    html = decodeHtmlBytes(frame.body);
-  } else {
-    html = await fetchRawHtml(snap, `http://${site.url}/`).catch(() => null);
+  // Se o frame já está cacheado (disco sobrevive a restart), nem baixa.
+  const frameKey = new URL(iframeUrl(snap.snapshotUrl)).toString();
+  let frame = getFrame(frameKey);
+  if (!frame) {
+    const fetched = await fetchFrameHtml(snap).catch(() => null);
+    if (fetched) {
+      setFrame(frameKey, fetched.body, fetched.contentType);
+      frame = { body: fetched.body, contentType: fetched.contentType, ts: Date.now() };
+    }
   }
+  const html = frame
+    ? decodeHtmlBytes(frame.body)
+    : await fetchRawHtml(snap, `http://${site.url}/`).catch(() => null);
   const junk = html ? isJunkPage(html) : false;
   const headline = html && !junk ? extractCardHeadline(html, site.name) : null;
 

@@ -20,6 +20,9 @@ const DATA_DIR =
 
 export interface DiskCacheAPI {
   get(dir: string, key: string, ttlMs: number): unknown;
+  /** Leitura sem TTL e sem deletar — para stale-if-error: snapshots são
+   *  imutáveis, uma entrada "expirada" continua correta. */
+  peek(dir: string, key: string): unknown;
   set(dir: string, key: string, value: unknown): void;
 }
 
@@ -69,6 +72,16 @@ function build(): DiskCacheAPI {
         return undefined;
       }
     },
+    peek(dir, key) {
+      try {
+        const e = JSON.parse(
+          fs.readFileSync(fileFor(dir, key), "utf8")
+        ) as { value: unknown };
+        return e.value;
+      } catch {
+        return undefined;
+      }
+    },
     set(dir, key, value) {
       try {
         const file = fileFor(dir, key);
@@ -86,8 +99,10 @@ function build(): DiskCacheAPI {
 export function installDiskCache(): void {
   if (!api) {
     api = build();
-    // Faxina no boot — barato (só stat) e evita acúmulo de expirados
-    sweep("frames", 30 * 24 * 60 * 60 * 1000);
+    // Faxina no boot — barato (só stat) e evita acúmulo de expirados.
+    // Frames vivem 1 ano: snapshots são imutáveis e o disco é o que
+    // sustenta o site quando o archive.org limita o IP.
+    sweep("frames", 365 * 24 * 60 * 60 * 1000);
     sweep("cdx", 7 * 24 * 60 * 60 * 1000);
   }
   (globalThis as Record<string, unknown>).__diskCache = api;

@@ -19,8 +19,11 @@ export interface FrameEntry {
 const mem = new Map<string, FrameEntry>();
 const MEM_TTL = 7 * 24 * 60 * 60 * 1000; // 7 dias
 const MEM_MAX = 300;
-const DISK_TTL = 30 * 24 * 60 * 60 * 1000; // 30 dias
-const DISK_MAX_BYTES = 3_000_000;
+// Snapshots são imutáveis: o cache de disco não expira por TTL — um frame
+// de 300 dias atrás é tão correto quanto um de ontem. Isso é o
+// "stale-if-error" definitivo: se o archive.org cair, tudo que já foi
+// baixado continua servindo para sempre (faxina só no sweep de boot).
+const DISK_MAX_BYTES = 8_000_000;
 
 interface DiskFrame {
   bodyB64: string;
@@ -34,7 +37,7 @@ export function getFrame(key: string): FrameEntry | null {
     if (Date.now() - e.ts <= MEM_TTL) return e;
     mem.delete(key);
   }
-  const disk = diskCache().get("frames", key, DISK_TTL) as DiskFrame | undefined;
+  const disk = diskCache().peek("frames", key) as DiskFrame | undefined;
   if (!disk?.bodyB64 || !disk.contentType) return null;
   try {
     const entry: FrameEntry = {

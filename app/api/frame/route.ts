@@ -1,24 +1,19 @@
 import { NextResponse } from "next/server";
 import { getFrame, setFrame } from "@/lib/frame-store";
-import { archiveOrgLimited, arquivoPtLimited, detectCharset, fetchArquivoPtUrl, recordArchiveOrgResult, recordArquivoPtResult } from "@/lib/wayback";
+import { archiveOrgLimited, arquivoPtLimited, detectCharset, fetchArquivoPtNode, nodeFetch, recordArchiveOrgResult, recordArquivoPtResult } from "@/lib/wayback";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 120;
 
-const UA = "Mozilla/5.0 (compatible; AquelaInternet/1.0; +https://aquelainternet.vercel.app)";
-
-async function fetchDirect(url: string, timeoutMs = 20000): Promise<Response | null> {
-  try {
-    const res = await fetch(url, {
-      headers: { "User-Agent": UA, Accept: "text/html,*/*" },
-      signal: AbortSignal.timeout(timeoutMs),
-      redirect: "follow",
-    });
-    return res;
-  } catch {
-    return null;
-  }
+async function fetchDirect(url: string, timeoutMs = 30000): Promise<Response | null> {
+  // nodeFetch (node:http): o fetch() do undici injeta sec-fetch-mode:cors
+  // e o archive.org responde 429 instantâneo a esse fingerprint.
+  const out = await nodeFetch(url, {
+    timeoutMs,
+    headers: { Accept: "text/html,*/*" },
+  });
+  return out?.res ?? null;
 }
 
 /** Retry direto com backoff: archive.org responde 429/5xx/conn refused
@@ -57,17 +52,18 @@ async function fetchArquivoPtFallback(waybackUrl: string): Promise<Response | nu
   if (arquivoPtLimited()) return null; // circuito aberto — não conta falha
 
   // arquivo.pt é instável — 2 tentativas; o circuito compartilhado
-  // (fetchArquivoPtUrl) pula o serviço quando ele está se recuperando
+  // (fetchArquivoPtNode) pula o serviço quando ele está se recuperando
   let answered = false;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const res = await fetchArquivoPtUrl(arquivoUrl, 25000);
+    const out = await fetchArquivoPtNode(arquivoUrl, 25000);
+    const res = out?.res ?? null;
     if (res && res.status !== 429 && res.status < 500) {
       answered = true;
       recordArquivoPtResult(true); // respondeu — fecha o circuito
       if (!res.ok) return null; // 4xx definitivo — captura não existe
       // arquivo.pt serve a captura mais próxima — rejeita se for de
       // outra época (ex.: pediu 2014 e só existe captura de 2005)
-      const got = /noFrame\/replay\/(\d{14})\//.exec(res.url)?.[1];
+      const got = /noFrame\/replay\/(\d{14})\//.exec(out?.url ?? "")?.[1];
       if (got && Math.abs(Number(got.slice(0, 8)) - Number(ts.slice(0, 8))) > 7) {
         return null;
       }

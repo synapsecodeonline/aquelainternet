@@ -83,21 +83,22 @@ export function recordArquivoPtResult(answered: boolean): void {
 }
 
 /** Fetch ao arquivo.pt com gate de circuito — retorna null imediato
- *  quando o serviço está limitado (sem gastar timeout). */
+ *  quando o serviço está limitado (sem gastar timeout). nodeFetch:
+ *  uniforme com archive.org e preserva a URL final dos redirects 307. */
+export async function fetchArquivoPtNode(
+  url: string,
+  timeoutMs = 18000
+): Promise<NodeFetchResult | null> {
+  if (arquivoPtLimited()) return null;
+  return nodeFetch(url, { timeoutMs });
+}
+
 export async function fetchArquivoPtUrl(
   url: string,
   timeoutMs = 18000
 ): Promise<Response | null> {
-  if (arquivoPtLimited()) return null;
-  try {
-    return await fetch(url, {
-      headers: { "User-Agent": UA },
-      signal: AbortSignal.timeout(timeoutMs),
-      redirect: "follow",
-    });
-  } catch {
-    return null;
-  }
+  const out = await fetchArquivoPtNode(url, timeoutMs);
+  return out?.res ?? null;
 }
 
 /** Resposta definitiva do arquivo.pt (qualquer status <500 exceto 429)
@@ -148,6 +149,135 @@ const PROXIES = [
 
 let lastCall = 0;
 
+// ---------------------------------------------------------------------------
+// nodeFetch — fetch via node:http/https para os endpoints de CONTEÚDO.
+//
+// O archive.org responde 429 instantâneo a qualquer request contendo o
+// header `sec-fetch-mode` — fingerprint de bot. O fetch() do Node (undici)
+// injeta `sec-fetch-mode: cors` sempre e NÃO permite sobrescrever (headers
+// `sec-*` são forbidden na spec). node:http só envia o que passamos, então
+// escapamos do fingerprint — medido: fetch() → 429 em ~300ms,
+// http.get com os mesmos headers → 200.
+//
+// `process.getBuiltinModule` evita import estático de node:* — este módulo
+// é importado por client components e um `import "node:http"` quebraria o
+// bundle do browser. No client retorna null (nunca é chamado lá mesmo).
+// ---------------------------------------------------------------------------
+type NodeHttp = typeof import("node:http");
+type NodeHttps = typeof import("node:https");
+type NodeStream = typeof import("node:stream");
+type IncomingMessage = import("node:http").IncomingMessage;
+
+function builtin<T>(name: string): T | null {
+  try {
+    const p = (
+      globalThis as {
+        process?: { getBuiltinModule?: (n: string) => unknown };
+      }
+    ).process;
+    return (p?.getBuiltinModule?.(name) as T | undefined) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export interface NodeFetchResult {
+  res: Response;
+  /** URL final após redirects — arquivo.pt resolve a captura via 307 e o
+   *  caller precisa dela p/ validar a janela de data. */
+  url: string;
+}
+
+const REDIRECT = Symbol("redirect");
+const HOP_BY_HOP = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+]);
+
+export async function nodeFetch(
+  url: string,
+  opts: {
+    timeoutMs?: number;
+    headers?: Record<string, string>;
+    maxRedirects?: number;
+  } = {}
+): Promise<NodeFetchResult | null> {
+  const timeoutMs = opts.timeoutMs ?? TIMEOUT_MS;
+  const httpMod = builtin<NodeHttp>("http");
+  const httpsMod = builtin<NodeHttps>("https");
+  const streamMod = builtin<NodeStream>("stream");
+  if (!httpMod || !httpsMod || !streamMod) return null;
+
+  let current = url;
+  for (let hop = 0; hop < (opts.maxRedirects ?? 5); hop++) {
+    const mod = current.startsWith("https:") ? httpsMod : httpMod;
+    const out = await new Promise<IncomingMessage | symbol | null>((resolve) => {
+      let req: import("node:http").ClientRequest;
+      try {
+        req = mod.get(
+          current,
+          {
+            headers: { "User-Agent": UA, ...(opts.headers ?? {}) },
+            timeout: timeoutMs,
+          },
+          (res) => {
+            const status = res.statusCode ?? 0;
+            const loc = res.headers.location;
+            if (status >= 300 && status < 400 && loc) {
+              res.resume();
+              try {
+                current = new URL(loc, current).toString();
+              } catch {
+                resolve(null);
+                return;
+              }
+              resolve(REDIRECT);
+              return;
+            }
+            // timeout do socket cobre o corpo também — sem isso um stream
+            // travado seguraria o semáforo para sempre
+            res.setTimeout(timeoutMs, () => res.destroy());
+            resolve(res);
+          }
+        );
+      } catch {
+        resolve(null);
+        return;
+      }
+      req.on("timeout", () => {
+        req.destroy();
+        resolve(null);
+      });
+      req.on("error", () => resolve(null));
+    });
+    if (out === REDIRECT) continue;
+    if (typeof out !== "object" || out === null) return null;
+
+    const status = out.statusCode ?? 0;
+    if (status < 200 || status > 599) {
+      out.resume();
+      return null;
+    }
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(out.headers)) {
+      if (v == null || HOP_BY_HOP.has(k)) continue;
+      headers.set(k, Array.isArray(v) ? v.join(", ") : String(v));
+    }
+    const noBody = status === 204 || status === 205 || status === 304;
+    const body = noBody
+      ? null
+      : (streamMod.Readable.toWeb(out) as ReadableStream<Uint8Array>);
+    return { res: new Response(body, { status, headers }), url: current };
+  }
+  return null;
+}
+
 export interface WaybackSnapshot {
   snapshotUrl: string;
   timestamp: string; // YYYYMMDDHHMMSS
@@ -160,31 +290,22 @@ async function throttle() {
   lastCall = Date.now();
 }
 
-async function fetchDirect(url: string, init?: RequestInit): Promise<Response | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  try {
-    const res = await fetch(url, {
-      ...init,
-      signal: controller.signal,
-      headers: {
-        "User-Agent": UA,
-        ...(init?.headers ?? {}),
-      },
-    });
-    return res;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+async function fetchDirect(url: string, init?: RequestInit, timeoutMs = TIMEOUT_MS): Promise<Response | null> {
+  // nodeFetch (node:http) — o fetch() do undici injeta sec-fetch-mode:cors
+  // e o archive.org responde 429 instantâneo a esse fingerprint.
+  const headers: Record<string, string> = {};
+  if (init?.headers && typeof init.headers === "object" && !(init.headers instanceof Headers)) {
+    for (const [k, v] of Object.entries(init.headers)) headers[k] = String(v);
   }
+  const out = await nodeFetch(url, { timeoutMs, headers });
+  return out?.res ?? null;
 }
 
-async function fetchViaProxy(url: string, init?: RequestInit): Promise<Response | null> {
+async function fetchViaProxy(url: string, init?: RequestInit, timeoutMs = TIMEOUT_MS): Promise<Response | null> {
   for (const proxyFn of PROXIES) {
     const proxyUrl = proxyFn(url);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS * 2); // proxies podem ser mais lentos
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(proxyUrl, {
         ...init,
@@ -204,7 +325,7 @@ async function fetchViaProxy(url: string, init?: RequestInit): Promise<Response 
   return null;
 }
 
-async function fetchWithTimeout(url: string, init?: RequestInit): Promise<Response | null> {
+async function fetchWithTimeout(url: string, init?: RequestInit, timeoutMs = TIMEOUT_MS): Promise<Response | null> {
   // O archive.org responde 429/503 quando limita (IPs de saída serverless
   // são compartilhados e muito requisitados). Retry com backoff evita que
   // uma rajada de consultas vire "sem captura" em massa.
@@ -215,14 +336,14 @@ async function fetchWithTimeout(url: string, init?: RequestInit): Promise<Respon
     await throttle();
 
     // Tenta direto primeiro
-    const direct = await fetchDirect(url, init);
+    const direct = await fetchDirect(url, init, timeoutMs);
     if (direct && (direct.ok || (direct.status !== 429 && direct.status < 500))) {
       if (isArchiveOrg) recordArchiveOrgResult(true);
       return direct;
     }
 
     // Se falhou (conn refused, timeout, 429/5xx), tenta via proxy
-    const proxied = await fetchViaProxy(url, init);
+    const proxied = await fetchViaProxy(url, init, timeoutMs);
     if (proxied && proxied.ok) {
       // proxy salvou, mas o direto ao archive.org segue limitado
       if (isArchiveOrg) recordArchiveOrgResult(false);
@@ -646,10 +767,10 @@ export async function fetchRawHtml(
     archiveOrgLimited() && url.includes("archive.org")
       ? arquivoPtRawFor(url)
       : null;
-  let res = await fetchWithTimeout(alt ?? url);
+  let res = await fetchWithTimeout(alt ?? url, undefined, 20_000);
   if ((!res || !res.ok) && alt) {
     // arquivo.pt não cobriu → sonda o archive.org (pode ter recuperado)
-    res = await fetchWithTimeout(url);
+    res = await fetchWithTimeout(url, undefined, 20_000);
   }
   if (!res || !res.ok) return null;
   // Lê só o início do documento — páginas arquivadas podem ter MBs e só
@@ -712,6 +833,36 @@ export interface FrameHtml {
 }
 
 const FRAME_MAX_BYTES = 8_000_000;
+/** Páginas `if_` completas levam 10-40s do IP da VPS — o timeout de 8s
+ *  do CDX derrubava todo prefetch de frame. */
+const FRAME_TIMEOUT_MS = 40_000;
+/** Máx. de downloads de página completa simultâneos — /api/day dispara
+ *  ~14; sem limite a rajada dispara o rate limit do archive.org. */
+const FRAME_CONCURRENCY = 4;
+let frameActive = 0;
+const frameQueue: (() => void)[] = [];
+
+async function acquireFrame(): Promise<void> {
+  if (frameActive < FRAME_CONCURRENCY) {
+    frameActive++;
+    return;
+  }
+  await new Promise<void>((resolve) => frameQueue.push(resolve));
+}
+
+function releaseFrame(): void {
+  const next = frameQueue.shift();
+  if (next) next();
+  else frameActive--;
+}
+
+/** Fetch direto de HTML completo — node:http (ver nodeFetch: o fetch()
+ *  do undici é fingerprintado com 429 pelo archive.org). Timeout
+ *  generoso porque o archive.org serve `if_` devagar p/ datacenter. */
+async function fetchFrameOnce(url: string): Promise<NodeFetchResult | null> {
+  await throttle();
+  return nodeFetch(url, { timeoutMs: FRAME_TIMEOUT_MS });
+}
 
 /** HTML completo do snapshot pronto p/ iframe (`if_`), com fallback
  *  arquivo.pt quando o circuito está aberto. Usado pelo prefetch de
@@ -734,40 +885,59 @@ export async function fetchFrameHtml(
     }
     urls.push(frameUrl);
   }
+  if (urls.length === 0) return null;
 
   const snapDay = snapshot.timestamp.slice(0, 8);
-  for (const u of urls) {
-    const res = await fetchWithTimeout(u);
-    if (!res || !res.ok) continue;
-    // arquivo.pt serve a captura mais próxima — rejeita se for de outra época
-    if (u.includes("arquivo.pt")) {
-      const got = /noFrame\/replay\/(\d{14})\//.exec(res.url)?.[1];
-      if (got && Math.abs(Number(got.slice(0, 8)) - Number(snapDay)) > 7) continue;
+  await acquireFrame();
+  try {
+    for (const u of urls) {
+      const isArq = u.includes("archive.org");
+      const isArqPt = u.includes("arquivo.pt");
+      const out = isArqPt
+        ? await fetchArquivoPtNode(u, FRAME_TIMEOUT_MS)
+        : await fetchFrameOnce(u);
+      const res = out?.res ?? null;
+      const finalUrl = out?.url ?? "";
+      // "answered" = serviço respondeu (mesmo 4xx/5xx) — timeout/conn
+      // refused alimenta o circuito; um 404 prova que não está limitado
+      if (isArq) {
+        recordArchiveOrgResult(!!res && res.status !== 429 && res.status < 500);
+      } else if (isArqPt) {
+        recordArquivoPtResult(!!res && res.status !== 429 && res.status < 500);
+      }
+      if (!res || !res.ok) continue;
+      // arquivo.pt serve a captura mais próxima — rejeita se for de outra época
+      if (isArqPt) {
+        const got = /noFrame\/replay\/(\d{14})\//.exec(finalUrl)?.[1];
+        if (got && Math.abs(Number(got.slice(0, 8)) - Number(snapDay)) > 7) continue;
+      }
+      const buf = await res.arrayBuffer().catch(() => null);
+      if (!buf || buf.byteLength === 0 || buf.byteLength > FRAME_MAX_BYTES) continue;
+      const raw = new Uint8Array(buf);
+      const headText = new TextDecoder("windows-1252").decode(
+        raw.subarray(0, Math.min(raw.length, 300_000))
+      );
+      const contentType = `text/html; charset=${detectCharset(raw, headText)}`;
+      // Mesma injeção de viewport do /api/frame — frames servidos do cache
+      // de prefetch precisam renderizar igual aos buscados sob demanda
+      let body = raw;
+      if (!/<meta[^>]+name\s*=\s*["']?viewport["']?/i.test(headText)) {
+        const meta = '<meta name="viewport" content="width=980, initial-scale=1">';
+        const headOpen = /<head(?:\s[^>]*)?>/i.exec(headText);
+        const pos = headOpen ? headOpen.index + headOpen[0].length : 0;
+        const metaBytes = new TextEncoder().encode(meta);
+        const out = new Uint8Array(body.length + metaBytes.length);
+        out.set(body.subarray(0, pos), 0);
+        out.set(metaBytes, pos);
+        out.set(body.subarray(pos), pos + metaBytes.length);
+        body = out;
+      }
+      return { body, contentType };
     }
-    const buf = await res.arrayBuffer().catch(() => null);
-    if (!buf || buf.byteLength === 0 || buf.byteLength > FRAME_MAX_BYTES) continue;
-    const raw = new Uint8Array(buf);
-    const headText = new TextDecoder("windows-1252").decode(
-      raw.subarray(0, Math.min(raw.length, 300_000))
-    );
-    const contentType = `text/html; charset=${detectCharset(raw, headText)}`;
-    // Mesma injeção de viewport do /api/frame — frames servidos do cache
-    // de prefetch precisam renderizar igual aos buscados sob demanda
-    let body = raw;
-    if (!/<meta[^>]+name\s*=\s*["']?viewport["']?/i.test(headText)) {
-      const meta = '<meta name="viewport" content="width=980, initial-scale=1">';
-      const headOpen = /<head(?:\s[^>]*)?>/i.exec(headText);
-      const pos = headOpen ? headOpen.index + headOpen[0].length : 0;
-      const metaBytes = new TextEncoder().encode(meta);
-      const out = new Uint8Array(body.length + metaBytes.length);
-      out.set(body.subarray(0, pos), 0);
-      out.set(metaBytes, pos);
-      out.set(body.subarray(pos), pos + metaBytes.length);
-      body = out;
-    }
-    return { body, contentType };
+    return null;
+  } finally {
+    releaseFrame();
   }
-  return null;
 }
 
 /**
