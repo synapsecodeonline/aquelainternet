@@ -194,8 +194,13 @@ Formato do card (story e feed):
    - `cdxSearch` (janela ±30 dias) — captura mais próxima (`comparar`),
      janela de fallback (`?site=` sem captura no dia) e timeline;
    - dedup por timestamp/digest, filtro `statuscode:200`.
-2. **Resiliência a rate limit** (archive.org recusa conexões de IPs com
-   muitas requisições):
+2. **Resiliência a rate limit** (archive.org recusa conexões de IPs de
+   datacenter com muitas requisições):
+   - **Cache persistente em disco** (`/app/data/frames|cdx/*.json`,
+     volume Docker) — frames 30 dias, CDX/HTML 7 dias; snapshots são
+     imutáveis, então cada URL só precisa de 1 fetch upstream na vida;
+     instalado via `instrumentation.ts` e acessado por `globalThis`
+     (wayback.ts também roda no client);
    - **Cache em memória** (`globalThis`, TTL 24h) para respostas CDX e
      HTML — snapshots são imutáveis, então cachear é seguro; resultados
      `null`/vazios **não** são cacheados (falha transitória não envenena);

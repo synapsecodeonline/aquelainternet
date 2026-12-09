@@ -110,7 +110,7 @@ export async function getDay(date: string): Promise<DayResult> {
   }
 
   // 2. Sites faltantes/stale → consulta Wayback em PARALELO.
-  // O throttle global (500ms) já serializa as chamadas ao archive.org,
+  // O throttle global (300ms) já serializa as chamadas ao archive.org,
   // mas os downloads de HTML se sobrepõem — uma data fria cai de ~40s para ~15s.
   const fetched = await Promise.all(missing.map((site) => fetchFromWayback(site, date)));
   for (let i = 0; i < missing.length; i++) {

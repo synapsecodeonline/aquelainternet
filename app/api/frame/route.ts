@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { diskCache } from "@/lib/disk-cache";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -93,14 +94,33 @@ interface FrameCacheEntry {
 const frameCache = new Map<string, FrameCacheEntry>();
 const FRAME_CACHE_TTL = 7 * 24 * 60 * 60 * 1000; // 7 dias
 const FRAME_CACHE_MAX = 300;
+// Camada persistente em /app/data/frames — snapshots são imutáveis e o
+// archive.org limita IPs de datacenter; sobrevive a restart do container.
+const DISK_FRAME_TTL = 30 * 24 * 60 * 60 * 1000; // 30 dias
+const DISK_FRAME_MAX_BYTES = 3_000_000;
+
+interface DiskFrame {
+  bodyB64: string;
+  contentType: string;
+  ts: number;
+}
 
 function frameCacheGet(key: string): FrameCacheEntry | null {
   const e = frameCache.get(key);
-  if (!e || Date.now() - e.ts > FRAME_CACHE_TTL) {
+  if (e) {
+    if (Date.now() - e.ts <= FRAME_CACHE_TTL) return e;
     frameCache.delete(key);
+  }
+  const disk = diskCache().get("frames", key, DISK_FRAME_TTL) as DiskFrame | undefined;
+  if (!disk?.bodyB64 || !disk.contentType) return null;
+  try {
+    const body = Uint8Array.from(Buffer.from(disk.bodyB64, "base64"));
+    const entry: FrameCacheEntry = { body, contentType: disk.contentType, ts: disk.ts };
+    frameCache.set(key, entry);
+    return entry;
+  } catch {
     return null;
   }
-  return e;
 }
 
 function frameCacheSet(key: string, entry: FrameCacheEntry): void {
@@ -108,6 +128,13 @@ function frameCacheSet(key: string, entry: FrameCacheEntry): void {
   if (frameCache.size > FRAME_CACHE_MAX) {
     const oldest = frameCache.keys().next().value;
     if (oldest) frameCache.delete(oldest);
+  }
+  if (entry.body.length <= DISK_FRAME_MAX_BYTES) {
+    diskCache().set("frames", key, {
+      bodyB64: Buffer.from(entry.body).toString("base64"),
+      contentType: entry.contentType,
+      ts: entry.ts,
+    } satisfies DiskFrame);
   }
 }
 
@@ -179,7 +206,12 @@ export async function GET(request: Request) {
   await acquireFetch();
   let res: Response | null;
   try {
-    res = await fetchWithRetry(cacheKey);
+    // arquivo.pt/wayback/<ts>/<url> devolve a UI de replay do arquivo.pt;
+    // noFrame/replay serve o HTML cru do snapshot diretamente
+    const fetchUrl = isArquivoPt
+      ? cacheKey.replace(/\/wayback\//, "/noFrame/replay/")
+      : cacheKey;
+    res = await fetchWithRetry(fetchUrl);
     // archive.org fora/limitando → mesmo snapshot no arquivo.pt
     if ((!res || !res.ok) && isWayback) {
       res = await fetchArquivoPtFallback(cacheKey);

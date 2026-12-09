@@ -13,6 +13,20 @@ interface CacheEntry {
 }
 const globalCache = ((globalThis as Record<string, unknown>).__cdxCache ??= new Map<string, CacheEntry>()) as Map<string, CacheEntry>;
 
+// Camada persistente (lib/disk-cache, instalada via instrumentation.ts no
+// server). wayback.ts é importado por client components, então o acesso é
+// via globalThis — no browser simplesmente não existe e o cache fica
+// só em memória. TTL de disco maior que o de memória: snapshots de datas
+// passadas são imutáveis e cada hit evita uma request ao archive.org.
+const DISK_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 dias
+interface DiskCacheBridge {
+  get(dir: string, key: string, ttlMs: number): unknown;
+  set(dir: string, key: string, value: unknown): void;
+}
+function diskCache(): DiskCacheBridge | undefined {
+  return (globalThis as Record<string, unknown>).__diskCache as DiskCacheBridge | undefined;
+}
+
 function getCacheKey(url: string): string {
   // Hash simples (djb2) — funciona em Node e browser
   let hash = 5381;
@@ -24,12 +38,18 @@ function getCacheKey(url: string): string {
 
 function getCached<T>(key: string): T | undefined {
   const entry = globalCache.get(key);
-  if (!entry || Date.now() - entry.ts > CACHE_TTL_MS) return undefined;
-  return entry.value as T;
+  if (entry && Date.now() - entry.ts <= CACHE_TTL_MS) return entry.value as T;
+  const disk = diskCache()?.get("cdx", key, DISK_CACHE_TTL_MS);
+  if (disk !== undefined) {
+    globalCache.set(key, { ts: Date.now(), value: disk });
+    return disk as T;
+  }
+  return undefined;
 }
 
 function setCached<T>(key: string, value: T): void {
   globalCache.set(key, { ts: Date.now(), value });
+  diskCache()?.set("cdx", key, value);
   // Limpa entradas antigas se o cache crescer muito
   if (globalCache.size > 1000) {
     const now = Date.now();
@@ -362,9 +382,10 @@ export function iframeUrl(snapshotUrl: string): string {
  * URL do HTML bruto original (sem toolbar do Wayback), para parsing.
  */
 export function rawHtmlUrl(snapshot: WaybackSnapshot, originalUrl?: string): string {
-  // arquivo.pt não tem o modificador id_ — a URL wayback já devolve o HTML arquivado
+  // arquivo.pt não tem o modificador id_ — noFrame/replay devolve o HTML
+  // arquivado cru (a URL /wayback/ devolve a UI de replay, não o conteúdo)
   if (snapshot.snapshotUrl.includes("arquivo.pt")) {
-    return snapshot.snapshotUrl;
+    return snapshot.snapshotUrl.replace(/\/wayback\//, "/noFrame/replay/");
   }
   const target = originalUrl ?? snapshot.snapshotUrl.replace(/^https?:\/\/web\.archive\.org\/web\/\d+\/?/, "");
   return `http://web.archive.org/web/${snapshot.timestamp}id_/${target}`;
