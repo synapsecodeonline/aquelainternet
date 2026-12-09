@@ -5,16 +5,23 @@ Google, UOL, Globo, Wikipedia e mais — renderizados do acervo real do
 [Wayback Machine](https://web.archive.org) (Internet Archive), sem nenhuma
 interface do Wayback visível.
 
-- 🌐 Produção: **https://aquelainternet.vercel.app**
-- 📦 Código: https://github.com/synapsecodeonline/aquelainternet (deploy automático na Vercel)
+- 🌐 Produção: **https://aquela.agitaweb.tech** (VPS Hostinger + Docker +
+  Traefik/Let's Encrypt — migrou do Vercel+ngrok+Supabase em 09/12/2026)
+- 📦 Código: https://github.com/synapsecodeonline/aquelainternet
 
 ## Arquitetura
 
 ```
-Usuário ──► Vercel (Next.js 14)
+Usuário ──► Traefik (HTTPS) ──► Next.js 14 standalone (node .next/standalone)
+              │                    container Docker na VPS
+              ├─ /api/* ──► store JSON local (/app/data, volume Docker)
+              │         └─ cache persistente de snapshots
+              │         ├─► Wayback Machine CDX  ← fonte real dos dados
+              │         ├─► arquivo.pt           ← fallback quando archive.org limita
+              │         └─► proxies públicos     ← último recurso p/ CDX/HTML
               │
-              ├─ /api/* ──► Supabase (Postgres)  ← cache persistente de snapshots
-              │         └─► Wayback Machine CDX  ← fonte real dos dados
+              ├─ /api/frame ──► proxy same-origin dos snapshots (streaming,
+              │                viewport mobile, detecção de charset)
               │
               ├─ /[date]/card, /buscar/card ──► thum.io / Microlink  ← screenshots p/ PNG
               │
@@ -24,9 +31,9 @@ Usuário ──► Vercel (Next.js 14)
 
 | Peça | Serviço | Plano |
 |---|---|---|
-| App Next.js (páginas + APIs + cards PNG) | Vercel | Hobby (grátis) |
-| Cache persistente (`snapshots`) | Supabase | Free |
-| Dados históricos | Internet Archive Wayback Machine | público |
+| App Next.js (páginas + APIs + cards PNG) | VPS Hostinger — Docker + Traefik | ~compartilhada |
+| Cache persistente (`snapshots`) | arquivo JSON (`lib/store.ts`, volume `aquela-data`) | local, sem serviço externo |
+| Dados históricos | Internet Archive Wayback Machine (+ arquivo.pt fallback) | público |
 | Screenshots das páginas | thum.io → Microlink (fallback) | free tiers |
 | Agendador de posts | script Python local / cron | — |
 
@@ -46,7 +53,7 @@ Usuário ──► Vercel (Next.js 14)
 
 - Input de data de nascimento com preview ("Você tinha X anos — era a fase Y").
 - Botão **"🕰️ Ver minha internet"** → `/{data}` com a data preenchida:
-  a página sorteia uma **amostra de até 20 portais** elegíveis naquela data
+  a página sorteia uma **amostra de até 14 portais** elegíveis naquela data
   e mostra só os que têm captura real — a pessoa vê vários portais e as
   notícias/manchetes do dia dela. A cada visita a amostra é diferente.
 
@@ -65,15 +72,17 @@ Usuário ──► Vercel (Next.js 14)
   GeoCities) e redes sociais com login (Orkut, Facebook, Twitter/X,
   Instagram) ficam como `nonNews`/`loginWall`: fora da busca geral, mas
   pesquisáveis digitando o domínio em `?site=`.
-- Cada card exibe: iframe da página arquivada (modo `if_`, sem toolbar do
-  Wayback), data do snapshot, nome do site, **até 4 chamadas de matéria
-  reais** extraídas do HTML (h1–h3 + links de headline, sem o nome do
-  site — fallback: h1 → og:title → title → meta description), link para
-  abrir o snapshot completo e spinner próprio até o iframe carregar.
-- A cada visita, o servidor **sorteia uma amostra de até 20 sites** da lista
+- Cada card exibe: iframe da página arquivada via **`/api/frame`** (proxy
+  same-origin com streaming progressivo, viewport mobile injetado e
+  detecção de charset — sem toolbar do Wayback), data do snapshot, nome do
+  site, **até 4 chamadas de matéria reais** extraídas do HTML (h1–h3 +
+  links de headline, sem o nome do site — fallback: h1 → og:title → title →
+  meta description), link para abrir o snapshot completo e spinner próprio
+  até o iframe carregar.
+- A cada visita, o servidor **sorteia uma amostra de até 14 sites** da lista
   elegível — datas revisitadas mostram combinações diferentes de portais, e
   a primeira carga fica mais rápida. O cache é por `(site, data)`, então os
-  sites sorteados vão se acumulando no Supabase.
+  sites sorteados vão se acumulando no store JSON local.
 - Seleção de sites **aleatória no navegador**: no máximo 10 cards por vez,
   sempre sites diferentes (nunca repete). O botão **"🔀 Novas sugestões"**
   sorteia um subconjunto diferente de sites a cada clique, sem recarregar
@@ -171,29 +180,42 @@ Formato do card (story e feed):
 | `GET /api/snapshot?url=&date=` | Snapshot mais próximo válido de um site em uma data |
 | `GET /api/day?date=` | Portais com captura no dia (JSON) |
 | `GET /api/site?url=&date=` | Captura de um site arbitrário na janela ±30 dias |
+| `GET /api/frame?u=` | Proxy same-origin p/ iframes: aceita `web.archive.org/web/*` e `arquivo.pt/wayback/*`; streaming progressivo, injeta viewport mobile e detecta charset da página |
 | `GET /[date]/card` | PNG do card (`?site=`, `?format=feed`) |
 | `GET /buscar/card` | PNG do card do domínio (`?site=`, `?date=`, `?ts=`) |
 | `GET /api/cron/daily` | Agendador: sorteia data + gera card (+ posta no IG se configurado). Auth: `Authorization: Bearer $CRON_SECRET`. `?dry=1` retorna só o JSON |
 
 ## Como o Wayback é consultado (`lib/wayback.ts` + `lib/search.ts`)
 
-1. **CDX API** em três modos:
+1. **CDX API** em três modos (HTTP — HTTPS ao archive.org é recusado
+   intermitentemente por rate limit):
    - `cdxExactDay` (`from=to=data`) — captura no dia exato (busca geral e
      regra do 1 card em data+domínio);
    - `cdxSearch` (janela ±30 dias) — captura mais próxima (`comparar`),
      janela de fallback (`?site=` sem captura no dia) e timeline;
    - dedup por timestamp/digest, filtro `statuscode:200`.
-2. **HTML bruto** (`id_`) baixado uma vez por candidato (limitado aos
+2. **Resiliência a rate limit** (archive.org recusa conexões de IPs com
+   muitas requisições):
+   - **Cache em memória** (`globalThis`, TTL 24h) para respostas CDX e
+     HTML — snapshots são imutáveis, então cachear é seguro; resultados
+     `null`/vazios **não** são cacheados (falha transitória não envenena);
+   - **Retry com backoff** (3 tentativas, 2s/4s) em conn refused/timeout/
+     429/5xx;
+   - **Fallback arquivo.pt** — quando o CDX do archive.org falha, consulta
+     o arquivo web português (`textsearch?versionHistory=`) e usa o
+     snapshot de `arquivo.pt/wayback/` quando há captura no dia;
+   - **Proxies públicos** (allorigins, corsproxy, codetabs) como último
+     recurso para CDX e HTML.
+3. **HTML bruto** (`id_`) baixado uma vez por candidato (limitado aos
    primeiros 300KB), decodificado **pelo charset declarado na página**
    (UTF-8 / windows-1252 / latin1 — corrige mojibake "conte�do" em
    acervos antigos) e validado: tamanho mínimo, blacklist de páginas
    estacionadas/erro do Wayback.
-3. **Manchetes** extraídas com Cheerio (h1–h3 + links com class/id de
+4. **Manchetes** extraídas com Cheerio (h1–h3 + links com class/id de
    headline, filtrando nav e nome do site) — até 4 por página; o card usa
    só a primeira.
-4. Regras de proteção: User-Agent customizado, timeout de 8s, intervalo
-   mínimo de 500ms entre chamadas ao archive.org, retry com backoff em
-   429/5xx.
+5. Regras de proteção: User-Agent customizado, timeout de 8s, intervalo
+   mínimo de 300ms entre chamadas ao archive.org, retry com backoff.
 
 Funções de busca (`lib/search.ts`):
 
@@ -208,13 +230,15 @@ Funções de busca (`lib/search.ts`):
 
 ## Cache (`lib/cache.ts`)
 
-- **Supabase** (tabela `snapshots`, chave única `site_slug + requested_date`)
-  quando as env vars estão configuradas — cache persistente entre deploys e
-  instâncias serverless.
-- **Memória** como fallback (funciona, mas zera a cada cold start).
-- Leituras quentes respondem em ~100ms; consultas frias levam ~10–60s
-  (serializadas pelo throttle de 500ms do Wayback) — a UI mostra loading
-  global e por card durante esse período.
+- **Store JSON** (`lib/store.ts`, `SNAPSHOT_DB_PATH` → `/app/data/snapshots.json`
+  em produção, volume Docker `aquela-data`) — cache persistente entre restarts,
+  chave `requested_date|site_slug`. Substituiu o Supabase em 09/12/2026.
+- Escritas atômicas serializadas (tmp+rename); falha de disco degrada p/ memória.
+- Leituras quentes respondem em ~100ms–5s (cache em memória do
+  `wayback.ts` + memCache do `cache.ts`); consultas frias levam ~10–15s
+  (amostra de 14 sites × CDX + HTML, serializadas pelo throttle de 300ms
+  do Wayback) — a UI mostra loading global e por card durante esse
+  período.
 - **Resultados negativos expiram em 10 min** (não 30 dias): se o Wayback
   falhar numa rajada de consultas, os `available: false` não envenenam o
   cache — a data se recupera sozinha na próxima visita. Snapshots reais
@@ -223,16 +247,22 @@ Funções de busca (`lib/search.ts`):
 ## Stack
 
 Next.js 14 (App Router) · React 18 · TypeScript · Tailwind CSS · Cheerio ·
-`next/og` (ImageResponse) · Supabase · thum.io + Microlink (screenshots) ·
-Vitest · Docker · Vercel (hosting + Cron)
+`next/og` (ImageResponse) · store JSON local · thum.io + Microlink (screenshots) ·
+Vitest · Docker · VPS Hostinger + Traefik (hosting + Cron via crontab)
 
 ## Como rodar local
 
 ```bash
 npm install
-cp .env.example .env   # opcional — sem Supabase usa cache em memória
+cp .env.example .env   # opcional — sem SNAPSHOT_DB_PATH usa ./data local
 npm run dev            # http://localhost:3000
 ```
+
+Produção: container Docker standalone na VPS (`docker compose up -d --build`),
+atrás do Traefik em `aquela.agitaweb.tech`.
+
+> Nota: o build standalone **não** copia `.next/static` nem `public`
+> automaticamente — sem esses dois `cp`, o site sobe sem CSS/JS.
 
 Com Docker:
 
@@ -246,19 +276,19 @@ A imagem é Next.js standalone multi-stage (`node:20-alpine`, non-root).
 
 | Variável | Obrigatória | Descrição |
 |---|---|---|
-| `NEXT_PUBLIC_SUPABASE_URL` | não | URL do projeto Supabase |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | não | Chave anon |
-| `SUPABASE_SERVICE_ROLE_KEY` | não | Chave service role (escrita, bypass RLS) |
+| `SNAPSHOT_DB_PATH` | não | Caminho do JSON de cache (default `./data/snapshots.json`; em prod `/app/data/...` no volume) |
 | `NEXT_PUBLIC_SITE_URL` | não | URL pública do site (og:image, canonical, UA). Default: `https://aquelainternet.vercel.app` |
-| `UPSTASH_REDIS_REST_URL` / `_TOKEN` | não | Rate limit opcional |
-| `CRON_SECRET` | não | Secret do `/api/cron/daily` (Vercel Cron ou automação externa) |
+| `CRON_SECRET` | não | Secret do `/api/cron/daily` (crontab do VPS faz curl com Bearer) |
 | `IG_ACCESS_TOKEN` | não | Token Graph API — modo post direto do endpoint |
 | `IG_USER_ID` | não | ID da conta Instagram Business (idem) |
 
-## Banco de dados
+## Persistência
 
-Migration em `supabase/migrations/001_snapshots.sql` — já aplicada em
-produção. RLS habilitado: leitura pública (anon), escrita só via service role.
+Não há mais banco externo: o cache de snapshots é um JSON atômico
+(`lib/store.ts`) persistido no volume Docker `aquela-data`. A migration
+legada do Supabase ficou em `supabase/migrations/` só como referência
+histórica — os dados de cache antigos não foram migrados (são recriados
+sozinhos via Wayback).
 
 ## Post automático no Instagram
 
@@ -275,10 +305,10 @@ Ele sorteia uma data, aquece o cache do dia e devolve o material pronto:
   recomendado para automações externas: o script baixa o `cardUrl`
   (PNG do card) e publica onde quiser com a `caption` pronta.
 - **Sem `dry`** → o próprio endpoint posta no Instagram via Graph API,
-  mas só se `IG_ACCESS_TOKEN` e `IG_USER_ID` estiverem configurados na
-  Vercel. Se não estiverem, retorna `instagram: { skipped: true }`.
-- Auth: `Authorization: Bearer $CRON_SECRET` (o Vercel Cron envia
-  automaticamente; automações externas devem enviar o header).
+  mas só se `IG_ACCESS_TOKEN` e `IG_USER_ID` estiverem no `.env` do VPS.
+  Se não estiverem, retorna `instagram: { skipped: true }`.
+- Auth: `Authorization: Bearer $CRON_SECRET` — o crontab do VPS chama
+  `/api/cron/daily` diariamente às 15:00 UTC via `docker exec`+wget.
 
 ### Credenciais do Instagram
 
@@ -286,18 +316,21 @@ Pré-requisitos: conta **Instagram Business/Creator** vinculada a uma
 página do Facebook + app no
 [Meta for Developers](https://developers.facebook.com/) com os escopos
 `instagram_basic` e `instagram_content_publish`. O token e o ID da conta
-(`GET /me/accounts` → conta IG vinculada) vão nas env vars `IG_*` da
-Vercel — configure-as só se quiser que o próprio endpoint poste; caso
+(`GET /me/accounts` → conta IG vinculada) vão nas env vars `IG_*` do
+`.env` no VPS — configure-as só se quiser que o próprio endpoint poste; caso
 contrário, a automação externa cuida da publicação.
 
 ## Deploy
 
-- **Vercel + GitHub (automático)**: push na `main` → build e deploy em
-  produção (~1min); outras branches viram previews.
-- Configuração: projeto `synapsecodeonline/aquelainternet`, env vars do
-  Supabase cadastradas em Production.
-- Domínio customizado: adicionar em Vercel → Settings → Domains e definir
-  `NEXT_PUBLIC_SITE_URL` com o novo domínio.
+- **VPS Hostinger** (`187.127.8.18`, Docker + Traefik/Let's Encrypt):
+  `docker compose up -d --build` em `/opt/aquelainternet` rebuilda e sobe;
+  Traefik emite/renova SSL para `aquela.agitaweb.tech` automaticamente.
+- Código-fonte: `docker-compose.yml` + `Dockerfile` (Next.js standalone,
+  `node:20-alpine`, non-root) — `NEXT_PUBLIC_SITE_URL` é build arg.
+- Cache: volume `aquela-data` em `/app/data` (`SNAPSHOT_DB_PATH`).
+- Cron diário: crontab root → `docker exec` wget em `/api/cron/daily`.
+- Histórico: rodou em Vercel (pausado por billing) → ngrok → VPS
+  (migração 09/12/2026, junto com Supabase→store JSON).
 
 ## Testes
 
@@ -310,10 +343,12 @@ npm run build                     # lint + typecheck + build
 Verificações manuais úteis:
 
 ```bash
-curl "https://aquelainternet.vercel.app/api/day?date=2014-07-07"
-curl -o card.png "https://aquelainternet.vercel.app/2014-07-07/card"        # story 1080×1920
-curl -o feed.png "https://aquelainternet.vercel.app/2014-07-07/card?format=feed"  # feed 1200×630
-curl -o site.png "https://aquelainternet.vercel.app/buscar/card?site=uol.com.br&ts=20080711000000"
+# produção
+SITE="https://aquela.agitaweb.tech"
+curl "$SITE/api/day?date=2014-07-07"
+curl -o card.png "$SITE/2014-07-07/card"        # story 1080×1920
+curl -o feed.png "$SITE/2014-07-07/card?format=feed"  # feed 1200×630
+curl -o site.png "$SITE/buscar/card?site=uol.com.br&ts=20080711000000"
 ```
 
 ## Estrutura
@@ -338,15 +373,15 @@ components/             SiteGrid, SiteCard, DatePicker, ShareCard,
 lib/                    wayback.ts (CDX + HTML + charset),
                         search.ts (findExact/Closest/Window/Timeline/
                         ByTimestamp, pickRecord),
-                        cache.ts (Supabase + memória, amostra de 20),
+                        cache.ts (store JSON + amostra de 14),
                         card-thumb.ts (screenshots p/ cards),
                         parse-headline.ts, sites.ts (lista curada),
-                        date.ts, era.ts, site.ts, supabase.ts
+                        date.ts, era.ts, site.ts, store.ts
 lib/__tests__/          testes Vitest
-supabase/migrations/    001_snapshots.sql
+supabase/migrations/    001_snapshots.sql (legado — não usado mais)
 types/                  tipos compartilhados (DayResult, SnapshotRecord…)
 scripts/                test-wayback.ts
-vercel.json             Vercel Cron diário (warm-up do card das 12h)
+cron diário             crontab do VPS → /api/cron/daily (15:00 UTC)
 prompt-*.md             especificação original do projeto (raiz)
 ```
 
@@ -364,8 +399,7 @@ prompt-*.md             especificação original do projeto (raiz)
 
 ## Roadmap / ideias
 
-- [ ] Domínio próprio (`aquelainternet.com`) + `NEXT_PUBLIC_SITE_URL`
-- [ ] Rotacionar as chaves do Supabase (foram expostas em chat)
+- [x] ~~Rotacionar as chaves do Supabase~~ — Supabase removido; nada a rotacionar
 - [x] UTM nas legendas para medir origem Instagram/WhatsApp
 - [x] Card Stories 1080×1920 (`?format=story`) e feed 1200×630
 - [x] Card de portal único: screenshot inteiro + manchete principal embaixo
@@ -376,7 +410,14 @@ prompt-*.md             especificação original do projeto (raiz)
 - [x] Busca data+domínio: 1 card no dia exato, senão ±30 dias do domínio
 - [x] Timeline do domínio sem data (`/buscar?site=`)
 - [x] Cards de share com URL data+domínio/`ts` exato em todas as telas
-- [x] Correção de charset (mojibake) no HTML arquivado
+- [x] Correção de charset (mojibake) no HTML arquivado — extração E exibição
+  no `/api/frame` (detecção de `<meta charset>` + BOM, default windows-1252)
+- [x] Resiliência a rate limit do archive.org: cache CDX 24h, retry,
+  fallback arquivo.pt e proxies públicos
+- [x] `/api/frame` com streaming progressivo (cards renderizam antes do
+  download completar)
+- [x] ~~Domínio próprio~~ — `aquela.agitaweb.tech` na VPS (subdomínio do
+  agitaweb.tech; `aquelainternet.com` próprio fica como ideia futura)
 - [x] Automação diária via `/api/cron/daily?dry=1` (JSON pronto p/ postar)
 - [ ] Credenciais do Instagram (`IG_ACCESS_TOKEN` + `IG_USER_ID`) → ativar posts
 - [ ] Self-hosted screenshot (Playwright) se os gratuitos virarem gargalo

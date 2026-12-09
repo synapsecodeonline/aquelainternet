@@ -1,3 +1,8 @@
+> **NOTA:** Este é o documento de especificação ORIGINAL do projeto
+> (histórico). O estado atual do código — arquitetura, fallbacks
+> (arquivo.pt, proxies, cache CDX), `/api/frame`, amostra de 14 sites,
+> streaming e charset — está documentado no `README.md`.
+
 PROJETO: "Aquela Internet" — A Internet No Dia Do Seu Aniversário
 
 ================================================================================
@@ -63,13 +68,13 @@ Estilo            | Tailwind CSS                        | —
 Componentes       | shadcn/ui                           | npx shadcn@latest init
                   |                                     | npx shadcn@latest add button
 OG Image          | ImageResponse de next/og            | App Router já inclui @vercel/og
-Banco (cache)     | Supabase (Postgres)                 | Env: NEXT_PUBLIC_SUPABASE_URL,
-                  |                                     | NEXT_PUBLIC_SUPABASE_ANON_KEY
+Banco (cache)     | Store JSON local (lib/store.ts)     | SNAPSHOT_DB_PATH; era Supabase até
+                  |                                     | 09/12/2026
 Rate limit (opc.) | Upstash Redis                       | npm install @upstash/ratelimit @upstash/redis
                   |                                     | Env: UPSTASH_REDIS_REST_URL,
                   |                                     | UPSTASH_REDIS_REST_TOKEN
 Parsing HTML      | Cheerio                             | npm install cheerio
-Deploy            | Vercel                              | —
+Deploy            | VPS Hostinger + Docker + Traefik    | era Vercel; migrou 09/12/2026
 Container         | Docker + Docker Compose             | Dockerfile multi-stage
                   |                                     | (node:20-alpine, standalone)
 
@@ -92,12 +97,13 @@ Comandos:
   docker compose down           # para
   docker build -t aquelainternet . && docker run -p 3000:3000 aquelainternet
 
-Variáveis de ambiente: todas opcionais. Sem Supabase, o app usa cache em
-memória por processo (funciona, mas não persiste entre restarts).
+Variáveis de ambiente: todas opcionais. Sem SNAPSHOT_DB_PATH, o app usa
+`./data/snapshots.json` (persiste em disco); falha de escrita degrada p/
+memória por processo.
 
 Desvio consciente do spec: app/[date]/card/route.tsx usa
 `runtime = "nodejs"` em vez de "edge", pois o card precisa chamar
-lib/cache.ts → Supabase/Cheerio, que não são edge-safe. ImageResponse
+lib/cache.ts → store JSON/Cheerio, que não são edge-safe. ImageResponse
 funciona normalmente em nodejs runtime.
 
 Página extra implementada: /[date]/share — preview do card PNG com botões
@@ -254,7 +260,7 @@ e sem necessidade de navegador.
 - Cache obrigatório — nunca chame o Wayback sem antes checar o cache (seção 6).
 
 ================================================================================
-6. CACHE E PERSISTÊNCIA (SUPABASE)
+6. CACHE E PERSISTÊNCIA (store JSON — era Supabase)
 ================================================================================
 
 6.1 Migration SQL
