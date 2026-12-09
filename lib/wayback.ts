@@ -27,6 +27,35 @@ function diskCache(): DiskCacheBridge | undefined {
   return (globalThis as Record<string, unknown>).__diskCache as DiskCacheBridge | undefined;
 }
 
+// Circuit breaker do archive.org: IPs de datacenter levam 429 em rajadas.
+// Após CIRCUIT_THRESHOLD chamadas diretas falhas, o circuito abre por
+// CIRCUIT_COOLDOWN_MS e as consultas passam a tentar arquivo.pt PRIMEIRO
+// (infra separada, sem o rate limit do archive.org). Ao fim do cooldown a
+// próxima chamada sonda o archive.org — se respondeu, o circuito fecha.
+// Estado em globalThis: compartilhado entre wayback.ts e /api/frame.
+const CIRCUIT = ((globalThis as Record<string, unknown>).__aoCircuit ??= {
+  fails: 0,
+  openUntil: 0,
+}) as { fails: number; openUntil: number };
+const CIRCUIT_THRESHOLD = 3;
+const CIRCUIT_COOLDOWN_MS = 5 * 60 * 1000;
+
+export function archiveOrgLimited(): boolean {
+  return Date.now() < CIRCUIT.openUntil;
+}
+
+export function recordArchiveOrgResult(directOk: boolean): void {
+  if (directOk) {
+    CIRCUIT.fails = 0;
+    CIRCUIT.openUntil = 0;
+    return;
+  }
+  CIRCUIT.fails += 1;
+  if (CIRCUIT.fails >= CIRCUIT_THRESHOLD) {
+    CIRCUIT.openUntil = Date.now() + CIRCUIT_COOLDOWN_MS;
+  }
+}
+
 function getCacheKey(url: string): string {
   // Hash simples (djb2) — funciona em Node e browser
   let hash = 5381;
@@ -129,26 +158,34 @@ async function fetchWithTimeout(url: string, init?: RequestInit): Promise<Respon
   // O archive.org responde 429/503 quando limita (IPs de saída serverless
   // são compartilhados e muito requisitados). Retry com backoff evita que
   // uma rajada de consultas vire "sem captura" em massa.
+  // Circuit breaker: só chamadas DIRETAS ao archive.org alimentam o
+  // contador — proxy salvo não fecha o circuito (o direto segue limitado).
+  const isArchiveOrg = url.includes("archive.org");
   for (let attempt = 0; attempt < 3; attempt++) {
     await throttle();
-    
+
     // Tenta direto primeiro
-    let res = await fetchDirect(url, init);
-    if (res && (res.ok || (res.status !== 429 && res.status < 500))) {
-      return res;
+    const direct = await fetchDirect(url, init);
+    if (direct && (direct.ok || (direct.status !== 429 && direct.status < 500))) {
+      if (isArchiveOrg) recordArchiveOrgResult(true);
+      return direct;
     }
-    
+
     // Se falhou (conn refused, timeout, 429/5xx), tenta via proxy
-    res = await fetchViaProxy(url, init);
-    if (res && res.ok) {
-      return res;
+    const proxied = await fetchViaProxy(url, init);
+    if (proxied && proxied.ok) {
+      // proxy salvou, mas o direto ao archive.org segue limitado
+      if (isArchiveOrg) recordArchiveOrgResult(false);
+      return proxied;
     }
-    
+
     // Ambos falharam → espera e tenta de novo
     if (attempt < 2) {
       await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
     }
   }
+  // Uma chamada = uma falha no circuito (não uma por tentativa)
+  if (isArchiveOrg) recordArchiveOrgResult(false);
   return null;
 }
 
@@ -335,38 +372,38 @@ export async function findSnapshot(
   const cached = getCached<WaybackSnapshot | null>(cacheKey);
   if (cached !== undefined) return cached;
 
-  const res = await fetchWithTimeout(api);
-  const rows: unknown = res && res.ok ? await res.json().catch(() => null) : null;
-  
-  // Se archive.org falhou, tenta arquivo.pt (hits já vêm ordenados:
-  // dia exato primeiro, depois o mais próximo dentro de ±3 dias)
-  if (!rows || !Array.isArray(rows) || rows.length < 2) {
-    const host = normalizeHost(url);
-    if (host) {
-      const arquivoHits = await fetchArquivoPt(host, date, 5);
-      const hit = arquivoHits[0];
-      if (hit) {
-        const snap: WaybackSnapshot = {
-          snapshotUrl: hit.snapshotUrl,
-          timestamp: hit.timestamp,
-          status: hit.status,
-        };
-        setCached(cacheKey, snap);
-        return snap;
-      }
-    }
-    // Não cacheia null — falha transitória não pode envenenar por 24h
-    return null;
-  }
-
-  const [ts, original, statuscode] = rows[1] as string[];
-  if (!ts || !original) return null;
-  const snap: WaybackSnapshot = {
-    snapshotUrl: `https://web.archive.org/web/${ts}/${original}`,
-    timestamp: ts,
-    status: String(statuscode ?? "200"),
+  const host = normalizeHost(url);
+  const tryArchive = async (): Promise<WaybackSnapshot | null> => {
+    const res = await fetchWithTimeout(api);
+    const rows: unknown = res && res.ok ? await res.json().catch(() => null) : null;
+    if (!rows || !Array.isArray(rows) || rows.length < 2) return null;
+    const [ts, original, statuscode] = rows[1] as string[];
+    if (!ts || !original) return null;
+    return {
+      snapshotUrl: `https://web.archive.org/web/${ts}/${original}`,
+      timestamp: ts,
+      status: String(statuscode ?? "200"),
+    };
   };
-  setCached(cacheKey, snap);
+  // arquivo.pt: hits já vêm ordenados — dia exato primeiro, depois o
+  // mais próximo dentro de ±3 dias (snapshots fora do dia ganham selo
+  // "Fora da data")
+  const tryArquivo = async (): Promise<WaybackSnapshot | null> => {
+    if (!host) return null;
+    const hit = (await fetchArquivoPt(host, date, 5))[0];
+    return hit
+      ? { snapshotUrl: hit.snapshotUrl, timestamp: hit.timestamp, status: hit.status }
+      : null;
+  };
+
+  // Circuito aberto (archive.org limitando) → arquivo.pt primeiro e o
+  // archive.org só é sondado se o arquivo.pt não cobrir
+  const snap = archiveOrgLimited()
+    ? ((await tryArquivo()) ?? (await tryArchive()))
+    : ((await tryArchive()) ?? (await tryArquivo()));
+
+  // Não cacheia null — falha transitória não pode envenenar por 24h
+  if (snap) setCached(cacheKey, snap);
   return snap;
 }
 
@@ -433,18 +470,44 @@ function decodeHtmlBytes(buf: Uint8Array): string {
   }
 }
 
+/** Equivalente arquivo.pt (noFrame/replay = HTML cru) de uma URL de
+ *  snapshot do archive.org — usada quando o circuito está aberto. */
+function arquivoPtRawFor(url: string): string | null {
+  const m = /web\.archive\.org\/web\/(\d{14})[^/]*\/(.+)$/i.exec(url);
+  if (!m) return null;
+  let original = m[2];
+  try {
+    original = decodeURIComponent(original);
+  } catch {
+    // já está decodificado
+  }
+  original = original
+    .replace(/^(https?):\/\/([^/:]+):80(\/|$)/i, "$1://$2$3")
+    .replace(/^(https?):\/\/([^/:]+):443(\/|$)/i, "$1://$2$3");
+  return `https://arquivo.pt/noFrame/replay/${m[1]}/${original}`;
+}
+
 export async function fetchRawHtml(
   snapshot: WaybackSnapshot,
   originalUrl?: string
 ): Promise<string | null> {
   const url = rawHtmlUrl(snapshot, originalUrl);
-  
+
   // Cache do HTML (primeiros 300KB) — snapshots são imutáveis
   const cacheKey = getCacheKey(`html:${url}`);
   const cached = getCached<string | null>(cacheKey);
   if (cached !== undefined) return cached;
-  
-  const res = await fetchWithTimeout(url);
+
+  // Circuito aberto → tenta o mesmo snapshot no arquivo.pt primeiro
+  const alt =
+    archiveOrgLimited() && url.includes("archive.org")
+      ? arquivoPtRawFor(url)
+      : null;
+  let res = await fetchWithTimeout(alt ?? url);
+  if ((!res || !res.ok) && alt) {
+    // arquivo.pt não cobriu → sonda o archive.org (pode ter recuperado)
+    res = await fetchWithTimeout(url);
+  }
   if (!res || !res.ok) return null;
   // Lê só o início do documento — páginas arquivadas podem ter MBs e só
   // precisamos do <head>/início do <body> para validar e extrair manchete.

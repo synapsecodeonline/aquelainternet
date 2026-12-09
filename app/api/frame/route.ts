@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { diskCache } from "@/lib/disk-cache";
+import { archiveOrgLimited, recordArchiveOrgResult } from "@/lib/wayback";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -211,10 +212,20 @@ export async function GET(request: Request) {
     const fetchUrl = isArquivoPt
       ? cacheKey.replace(/\/wayback\//, "/noFrame/replay/")
       : cacheKey;
-    res = await fetchWithRetry(fetchUrl);
-    // archive.org fora/limitando → mesmo snapshot no arquivo.pt
-    if ((!res || !res.ok) && isWayback) {
+    if (isWayback && archiveOrgLimited()) {
+      // Circuito aberto → arquivo.pt primeiro; archive.org só sonda se falhar
       res = await fetchArquivoPtFallback(cacheKey);
+      if (!res || !res.ok) {
+        res = await fetchWithRetry(fetchUrl);
+        recordArchiveOrgResult(res !== null);
+      }
+    } else {
+      res = await fetchWithRetry(fetchUrl);
+      if (isWayback) recordArchiveOrgResult(res !== null);
+      // archive.org fora/limitando → mesmo snapshot no arquivo.pt
+      if ((!res || !res.ok) && isWayback) {
+        res = await fetchArquivoPtFallback(cacheKey);
+      }
     }
   } finally {
     releaseFetch();
