@@ -277,7 +277,7 @@ A imagem é Next.js standalone multi-stage (`node:20-alpine`, non-root).
 | Variável | Obrigatória | Descrição |
 |---|---|---|
 | `SNAPSHOT_DB_PATH` | não | Caminho do JSON de cache (default `./data/snapshots.json`; em prod `/app/data/...` no volume) |
-| `NEXT_PUBLIC_SITE_URL` | não | URL pública do site (og:image, canonical, UA). Default: `https://aquelainternet.vercel.app` |
+| `NEXT_PUBLIC_SITE_URL` | não | URL pública do site (og:image, canonical, UA). Em prod: `https://aquela.agitaweb.tech` |
 | `CRON_SECRET` | não | Secret do `/api/cron/daily` (crontab do VPS faz curl com Bearer) |
 | `IG_ACCESS_TOKEN` | não | Token Graph API — modo post direto do endpoint |
 | `IG_USER_ID` | não | ID da conta Instagram Business (idem) |
