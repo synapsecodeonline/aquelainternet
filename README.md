@@ -194,13 +194,23 @@ Formato do card (story e feed):
    - `cdxSearch` (janela ±30 dias) — captura mais próxima (`comparar`),
      janela de fallback (`?site=` sem captura no dia) e timeline;
    - dedup por timestamp/digest, filtro `statuscode:200`.
-2. **Resiliência a rate limit** (archive.org recusa conexões de IPs de
-   datacenter com muitas requisições):
+2. **Resiliência a rate limit** (archive.org recusa IPs de datacenter):
+   - **`nodeFetch` (node:http) para conteúdo** — causa raiz do "snapshot
+     indisponível": o archive.org responde **429 instantâneo** a qualquer
+     request com header `sec-fetch-mode` (fingerprint de bot), e o
+     `fetch()` do Node (undici) injeta `sec-fetch-mode: cors` sempre —
+     headers `sec-*` são forbidden e não dá para remover. `node:http`
+     só envia o que passamos → 200. Implementado via
+     `process.getBuiltinModule` (sem `import "node:*"` estático, pois
+     wayback.ts é importado por client components); redirect manual,
+     timeout de socket cobrindo corpo, URL final preservada p/ o
+     gap-check do arquivo.pt;
    - **Cache persistente em disco** (`/app/data/frames|cdx/*.json`,
-     volume Docker) — frames 30 dias, CDX/HTML 7 dias; snapshots são
-     imutáveis, então cada URL só precisa de 1 fetch upstream na vida;
-     instalado via `instrumentation.ts` e acessado por `globalThis`
-     (wayback.ts também roda no client);
+     volume Docker) — CDX/HTML 7 dias; **frames sem TTL** (snapshots
+     são imutáveis → stale-if-error permanente, sweep de boot em 365d);
+     cada URL só precisa de 1 fetch upstream na vida; instalado via
+     `instrumentation.ts` e acessado por `globalThis` (wayback.ts também
+     roda no client);
    - **Cache em memória** (`globalThis`, TTL 24h) para respostas CDX e
      HTML — snapshots são imutáveis, então cachear é seguro; resultados
      `null`/vazios **não** são cacheados (falha transitória não envenena);
@@ -217,7 +227,11 @@ Formato do card (story e feed):
    - **Prefetch de frames** — `/api/day` baixa o HTML completo (`if_`)
      uma vez por site: serve p/ manchete/junk E já grava no cache de
      frames (`lib/frame-store`), então o iframe do card não faz novo
-     fetch upstream — corta ~50% das requests e torna cards instantâneos;
+     fetch upstream — corta ~50% das requests e torna cards instantâneos.
+     Semáforo de 4 downloads simultâneos (rajada paralela alimentava o
+     rate limit) e timeouts por endpoint: 40s p/ página completa
+     (o archive.org serve `if_` devagar p/ datacenter), 20s p/ HTML
+     de manchete, 8s p/ CDX;
    - **Proxies públicos** (allorigins, corsproxy, codetabs) como último
      recurso para CDX e HTML na descoberta de snapshots.
 3. **HTML do snapshot** (`if_`, página completa) baixado uma vez por
@@ -229,8 +243,10 @@ Formato do card (story e feed):
 4. **Manchetes** extraídas com Cheerio (h1–h3 + links com class/id de
    headline, filtrando nav e nome do site) — até 4 por página; o card usa
    só a primeira.
-5. Regras de proteção: User-Agent customizado, timeout de 8s, intervalo
-   mínimo de 300ms entre chamadas ao archive.org, retry com backoff.
+5. Regras de proteção: User-Agent customizado, timeouts por endpoint
+   (8s CDX / 20s HTML / 40s frame / 30s `/api/frame`), intervalo mínimo
+   de 300ms entre chamadas ao archive.org, retry com backoff e
+   semáforos de concorrência (3 no `/api/frame`, 4 no prefetch).
 
 Funções de busca (`lib/search.ts`):
 
@@ -427,9 +443,12 @@ prompt-*.md             especificação original do projeto (raiz)
 - [x] Cards de share com URL data+domínio/`ts` exato em todas as telas
 - [x] Correção de charset (mojibake) no HTML arquivado — extração E exibição
   no `/api/frame` (detecção de `<meta charset>` + BOM, default windows-1252)
-- [x] Resiliência a rate limit: cache persistente em disco, retry,
-  circuit breakers duplos (archive.org + arquivo.pt), arquivo.pt via
-  TimeMap, prefetch de frames no `/api/day` e proxies na descoberta
+- [x] Resiliência a rate limit: **nodeFetch via node:http** (contorna o
+  429 por fingerprint `sec-fetch-mode` do undici — causa raiz do
+  "snapshot indisponível"), cache persistente em disco sem TTL p/ frames
+  (stale-if-error permanente), retry, circuit breakers duplos
+  (archive.org + arquivo.pt), arquivo.pt via TimeMap, prefetch de frames
+  no `/api/day` com semáforo e proxies na descoberta
 - [x] `/api/frame` com streaming progressivo (cards renderizam antes do
   download completar)
 - [x] ~~Domínio próprio~~ — `aquelainternet.agitaweb.tech` na VPS (subdomínio do
