@@ -133,29 +133,65 @@ async function fetchWithTimeout(url: string, init?: RequestInit): Promise<Respon
 }
 
 /** Fallback: arquivo.pt (arquivo web português) quando archive.org falha.
- *  API similar mas retorna formato diferente — converte para CdxHit. */
+ *  Tem CDX próprio compatível: /wayback/cdx?url=&from=&to=&limit=.
+ *  Resposta em JSON-lines: "urlkey timestamp {json-meta}" — consulta
+ *  janela de ±3 dias e ordena: captura do dia exato primeiro, depois a
+ *  mais próxima (snapshots fora do dia ganham selo "Fora da data"). */
 async function fetchArquivoPt(host: string, date: string, limit: number): Promise<CdxHit[]> {
   try {
-    const api = `https://arquivo.pt/textsearch?versionHistory=${encodeURIComponent(host)}&maxItems=${limit}`;
-    const res = await fetch(api, {
-      headers: { "User-Agent": UA },
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!res.ok) return [];
-    const data = await res.json().catch(() => null);
-    if (!data?.response_items) return [];
-    
-    const targetDate = date.replace(/-/g, "");
-    return data.response_items
-      .filter((item: { tstamp?: string }) => item.tstamp?.startsWith(targetDate.slice(0, 6))) // mesmo mês
-      .map((item: { tstamp: string; originalURL: string; digest?: string; linkToArchive?: string }) => ({
-        timestamp: item.tstamp,
-        original: item.originalURL,
+    const d = date.replace(/-/g, "");
+    const day = Number(d);
+    const from = new Date(Date.parse(`${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}T00:00:00Z`) - 3 * 86400000)
+      .toISOString().slice(0, 10).replace(/-/g, "");
+    const to = new Date(Date.parse(`${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}T00:00:00Z`) + 3 * 86400000)
+      .toISOString().slice(0, 10).replace(/-/g, "");
+    const api =
+      `https://arquivo.pt/wayback/cdx?url=${encodeURIComponent(host)}` +
+      `&from=${from}&to=${to}&limit=${limit * 4}`;
+    // arquivo.pt é instável — 2 tentativas antes de desistir
+    let text = "";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(api, {
+          headers: { "User-Agent": UA },
+          signal: AbortSignal.timeout(20000),
+        });
+        if (!res.ok) continue;
+        text = await res.text();
+        break;
+      } catch {
+        if (attempt === 0) await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+    if (!text) return [];
+    const hits: CdxHit[] = [];
+    for (const line of text.split("\n")) {
+      const sp1 = line.indexOf(" ");
+      const sp2 = line.indexOf(" ", sp1 + 1);
+      if (sp1 < 0 || sp2 < 0) continue;
+      const timestamp = line.slice(sp1 + 1, sp2);
+      let meta: { url?: string; status?: string; digest?: string };
+      try {
+        meta = JSON.parse(line.slice(sp2 + 1));
+      } catch {
+        continue;
+      }
+      if (!meta.url || String(meta.status) !== "200") continue;
+      hits.push({
+        timestamp,
+        original: meta.url,
         status: "200",
-        digest: item.digest ?? "",
-        snapshotUrl: item.linkToArchive ?? `https://arquivo.pt/wayback/${item.tstamp}/${item.originalURL}`,
-      }))
-      .slice(0, limit);
+        digest: meta.digest ?? "",
+        snapshotUrl: `https://arquivo.pt/wayback/${timestamp}/${meta.url}`,
+      });
+    }
+    // exato primeiro, depois mais próximo do dia pedido
+    hits.sort((a, b) => {
+      const da = a.timestamp.startsWith(d) ? 0 : Math.abs(Number(a.timestamp.slice(0, 8)) - day);
+      const db = b.timestamp.startsWith(d) ? 0 : Math.abs(Number(b.timestamp.slice(0, 8)) - day);
+      return da - db;
+    });
+    return hits.slice(0, limit);
   } catch {
     return [];
   }
@@ -282,17 +318,18 @@ export async function findSnapshot(
   const res = await fetchWithTimeout(api);
   const rows: unknown = res && res.ok ? await res.json().catch(() => null) : null;
   
-  // Se archive.org falhou, tenta arquivo.pt
+  // Se archive.org falhou, tenta arquivo.pt (hits já vêm ordenados:
+  // dia exato primeiro, depois o mais próximo dentro de ±3 dias)
   if (!rows || !Array.isArray(rows) || rows.length < 2) {
     const host = normalizeHost(url);
     if (host) {
       const arquivoHits = await fetchArquivoPt(host, date, 5);
-      const exactHit = arquivoHits.find(h => h.timestamp.startsWith(d));
-      if (exactHit) {
+      const hit = arquivoHits[0];
+      if (hit) {
         const snap: WaybackSnapshot = {
-          snapshotUrl: exactHit.snapshotUrl,
-          timestamp: exactHit.timestamp,
-          status: exactHit.status,
+          snapshotUrl: hit.snapshotUrl,
+          timestamp: hit.timestamp,
+          status: hit.status,
         };
         setCached(cacheKey, snap);
         return snap;

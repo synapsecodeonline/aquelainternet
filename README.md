@@ -180,7 +180,7 @@ Formato do card (story e feed):
 | `GET /api/snapshot?url=&date=` | Snapshot mais próximo válido de um site em uma data |
 | `GET /api/day?date=` | Portais com captura no dia (JSON) |
 | `GET /api/site?url=&date=` | Captura de um site arbitrário na janela ±30 dias |
-| `GET /api/frame?u=` | Proxy same-origin p/ iframes: aceita `web.archive.org/web/*` e `arquivo.pt/wayback/*`; streaming progressivo, injeta viewport mobile e detecta charset da página |
+| `GET /api/frame?u=` | Proxy same-origin p/ iframes: aceita `web.archive.org/web/*` e `arquivo.pt/wayback/*`; streaming progressivo, injeta viewport mobile, detecta charset; se archive.org limitar, cai p/ `arquivo.pt/noFrame/replay/` (HTML cru, captura mais próxima ±7 dias) |
 | `GET /[date]/card` | PNG do card (`?site=`, `?format=feed`) |
 | `GET /buscar/card` | PNG do card do domínio (`?site=`, `?date=`, `?ts=`) |
 | `GET /api/cron/daily` | Agendador: sorteia data + gera card (+ posta no IG se configurado). Auth: `Authorization: Bearer $CRON_SECRET`. `?dry=1` retorna só o JSON |
@@ -202,10 +202,11 @@ Formato do card (story e feed):
    - **Retry com backoff** (3 tentativas, 2s/4s) em conn refused/timeout/
      429/5xx;
    - **Fallback arquivo.pt** — quando o CDX do archive.org falha, consulta
-     o arquivo web português (`textsearch?versionHistory=`) e usa o
-     snapshot de `arquivo.pt/wayback/` quando há captura no dia;
+     o CDX do arquivo web português (`/wayback/cdx?url=&from=&to=`,
+     janela ±3 dias) e usa o snapshot de `arquivo.pt/wayback/` ordenado
+     por proximidade do dia;
    - **Proxies públicos** (allorigins, corsproxy, codetabs) como último
-     recurso para CDX e HTML.
+     recurso para CDX e HTML na descoberta de snapshots.
 3. **HTML bruto** (`id_`) baixado uma vez por candidato (limitado aos
    primeiros 300KB), decodificado **pelo charset declarado na página**
    (UTF-8 / windows-1252 / latin1 — corrige mojibake "conte�do" em
@@ -413,7 +414,8 @@ prompt-*.md             especificação original do projeto (raiz)
 - [x] Correção de charset (mojibake) no HTML arquivado — extração E exibição
   no `/api/frame` (detecção de `<meta charset>` + BOM, default windows-1252)
 - [x] Resiliência a rate limit do archive.org: cache CDX 24h, retry,
-  fallback arquivo.pt e proxies públicos
+  fallback arquivo.pt (CDX p/ descoberta, `noFrame/replay` p/ frames) e
+  proxies públicos na descoberta
 - [x] `/api/frame` com streaming progressivo (cards renderizam antes do
   download completar)
 - [x] ~~Domínio próprio~~ — `aquela.agitaweb.tech` na VPS (subdomínio do

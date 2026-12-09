@@ -6,18 +6,11 @@ export const maxDuration = 120;
 
 const UA = "Mozilla/5.0 (compatible; AquelaInternet/1.0; +https://aquelainternet.vercel.app)";
 
-// Proxies públicos como fallback quando archive.org recusa conexão direta
-const PROXIES = [
-  (url: string) => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
-  (url: string) => `https://corsproxy.io/?url=${encodeURIComponent(url)}`,
-  (url: string) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
-];
-
-async function fetchDirect(url: string): Promise<Response | null> {
+async function fetchDirect(url: string, timeoutMs = 20000): Promise<Response | null> {
   try {
     const res = await fetch(url, {
       headers: { "User-Agent": UA, Accept: "text/html,*/*" },
-      signal: AbortSignal.timeout(35000),
+      signal: AbortSignal.timeout(timeoutMs),
       redirect: "follow",
     });
     return res;
@@ -26,41 +19,121 @@ async function fetchDirect(url: string): Promise<Response | null> {
   }
 }
 
-async function fetchViaProxy(url: string): Promise<Response | null> {
-  for (const proxyFn of PROXIES) {
-    const proxyUrl = proxyFn(url);
-    try {
-      const res = await fetch(proxyUrl, {
-        headers: { "User-Agent": UA, Accept: "text/html,*/*" },
-        signal: AbortSignal.timeout(45000), // proxies podem ser mais lentos
-        redirect: "follow",
-      });
-      if (res.ok) return res;
-    } catch {
-      // tenta próximo proxy
-    }
-  }
-  return null;
-}
-
-/** Retry com backoff: archive.org recusa conexões (429/5xx/conn refused)
- *  quando recebe rajadas. Snapshots lentos podem levar 30s+. */
+/** Retry direto com backoff: archive.org responde 429/5xx/conn refused
+ *  quando limita. */
 async function fetchWithRetry(url: string): Promise<Response | null> {
   for (let attempt = 0; attempt < 3; attempt++) {
-    // Tenta direto primeiro
-    let res = await fetchDirect(url);
+    const res = await fetchDirect(url);
     if (res && res.ok) return res;
     if (res && res.status !== 429 && res.status < 500) return res;
-
-    // Se falhou, tenta via proxy
-    res = await fetchViaProxy(url);
-    if (res && res.ok) return res;
-
     if (attempt < 2) {
       await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
     }
   }
   return null;
+}
+
+/** Último recurso quando archive.org está fora/limitando: arquivo.pt
+ *  (infra separada). O endpoint noFrame/replay resolve sozinho a captura
+ *  mais próxima via redirect 307 e serve o HTML cru — um único fetch
+ *  substitui consulta CDX + download, e não passa pela UI de replay. */
+async function fetchArquivoPtFallback(waybackUrl: string): Promise<Response | null> {
+  const m = /web\.archive\.org\/web\/(\d{14})[^/]*\/(.+)$/i.exec(waybackUrl);
+  if (!m) return null;
+  const [, ts, originalEncoded] = m;
+  let original: string;
+  try {
+    original = decodeURIComponent(originalEncoded);
+  } catch {
+    original = originalEncoded;
+  }
+  // arquivo.pt não aceita porta default na URL original
+  original = original
+    .replace(/^(https?):\/\/([^/:]+):80(\/|$)/i, "$1://$2$3")
+    .replace(/^(https?):\/\/([^/:]+):443(\/|$)/i, "$1://$2$3");
+  const arquivoUrl = `https://arquivo.pt/noFrame/replay/${ts}/${original}`;
+
+  // arquivo.pt é instável — 2 tentativas antes de desistir
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(arquivoUrl, {
+        headers: { "User-Agent": UA, Accept: "text/html,*/*" },
+        signal: AbortSignal.timeout(25000),
+        redirect: "follow",
+      });
+      if (!res.ok) {
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 1000));
+          continue;
+        }
+        return null;
+      }
+      // arquivo.pt serve a captura mais próxima — rejeita se for de
+      // outra época (ex.: pediu 2014 e só existe captura de 2005)
+      const got = /noFrame\/replay\/(\d{14})\//.exec(res.url)?.[1];
+      if (got && Math.abs(Number(got.slice(0, 8)) - Number(ts.slice(0, 8))) > 7) {
+        return null;
+      }
+      return res;
+    } catch {
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 1000));
+    }
+  }
+  return null;
+}
+
+// Cache de respostas de frame — snapshots são imutáveis, então o HTML
+// pode ser servido do cache sem bater no archive.org (que responde 429
+// quando o IP acumula requests). Cap generoso p/ VPS com pouca RAM.
+interface FrameCacheEntry {
+  body: Uint8Array;
+  contentType: string;
+  ts: number;
+}
+const frameCache = new Map<string, FrameCacheEntry>();
+const FRAME_CACHE_TTL = 7 * 24 * 60 * 60 * 1000; // 7 dias
+const FRAME_CACHE_MAX = 300;
+
+function frameCacheGet(key: string): FrameCacheEntry | null {
+  const e = frameCache.get(key);
+  if (!e || Date.now() - e.ts > FRAME_CACHE_TTL) {
+    frameCache.delete(key);
+    return null;
+  }
+  return e;
+}
+
+function frameCacheSet(key: string, entry: FrameCacheEntry): void {
+  frameCache.set(key, entry);
+  if (frameCache.size > FRAME_CACHE_MAX) {
+    const oldest = frameCache.keys().next().value;
+    if (oldest) frameCache.delete(oldest);
+  }
+}
+
+// Semáforo: no máximo MAX_CONCURRENT buscas upstream simultâneas.
+// Uma página com 10 cards dispara 10 iframes → sem limite isso vira
+// rajada no archive.org e ele responde 429 para o IP inteiro da VPS.
+const MAX_CONCURRENT = 3;
+let activeFetches = 0;
+const fetchQueue: (() => void)[] = [];
+
+async function acquireFetch(): Promise<void> {
+  if (activeFetches < MAX_CONCURRENT) {
+    activeFetches++;
+    return;
+  }
+  // slot será transferido por releaseFetch — não incrementar aqui
+  await new Promise<void>((resolve) => fetchQueue.push(resolve));
+}
+
+function releaseFetch(): void {
+  const next = fetchQueue.shift();
+  if (next) {
+    next(); // transfere o slot: activeFetches permanece contando este fetch
+  } else {
+    activeFetches--;
+  }
 }
 
 /**
@@ -92,16 +165,31 @@ export async function GET(request: Request) {
     return new Response("forbidden", { status: 403 });
   }
 
-  const res = await fetchWithRetry(target.toString());
+  const cacheKey = target.toString();
+  const cached = frameCacheGet(cacheKey);
+  if (cached) {
+    return new NextResponse(cached.body as unknown as BodyInit, {
+      headers: {
+        "Content-Type": cached.contentType,
+        "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400",
+      },
+    });
+  }
+
+  await acquireFetch();
+  let res: Response | null;
+  try {
+    res = await fetchWithRetry(cacheKey);
+    // archive.org fora/limitando → mesmo snapshot no arquivo.pt
+    if ((!res || !res.ok) && isWayback) {
+      res = await fetchArquivoPtFallback(cacheKey);
+    }
+  } finally {
+    releaseFetch();
+  }
   if (!res || !res.ok) {
     return new Response("snapshot indisponível", { status: 502 });
   }
-
-  const headers = {
-    "Content-Type": "text/html; charset=utf-8",
-    // snapshots são imutáveis — cache agressivo na borda
-    "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400",
-  };
 
   // Só injeta viewport se a página não declarou uma própria
   const hasViewportIn = (s: string) =>
@@ -117,7 +205,14 @@ export async function GET(request: Request) {
         ? html.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}${meta}`)
         : meta + html;
     }
-    return new NextResponse(out, { headers });
+    const body = new TextEncoder().encode(out);
+    frameCacheSet(cacheKey, { body, contentType: "text/html; charset=utf-8", ts: Date.now() });
+    return new NextResponse(body, {
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400",
+      },
+    });
   }
 
   // Streaming: bufferiza só até </head> (ou 300KB) para decidir a injeção
@@ -184,25 +279,41 @@ export async function GET(request: Request) {
       }
     }
   }
+  const contentType = `text/html; charset=${charset ?? "windows-1252"}`;
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      const collected: Uint8Array[] = [];
+      const send = (chunk: Uint8Array) => {
+        collected.push(chunk);
+        controller.enqueue(chunk);
+      };
       try {
         if (injectPos >= 0) {
-          controller.enqueue(headBytes.subarray(0, injectPos));
-          controller.enqueue(metaBytes);
-          controller.enqueue(headBytes.subarray(injectPos));
+          send(headBytes.subarray(0, injectPos));
+          send(metaBytes);
+          send(headBytes.subarray(injectPos));
         } else {
-          controller.enqueue(headBytes);
+          send(headBytes);
         }
         if (!exhausted) {
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
-            controller.enqueue(value);
+            send(value);
           }
         }
         controller.close();
+
+        // Snapshot imutável → guarda resposta final p/ próximos pedidos
+        const total = collected.reduce((n, c) => n + c.length, 0);
+        const body = new Uint8Array(total);
+        let off = 0;
+        for (const c of collected) {
+          body.set(c, off);
+          off += c.length;
+        }
+        frameCacheSet(cacheKey, { body, contentType, ts: Date.now() });
       } catch (e) {
         controller.error(e);
       } finally {
@@ -213,8 +324,8 @@ export async function GET(request: Request) {
 
   return new NextResponse(stream, {
     headers: {
-      ...headers,
-      "Content-Type": `text/html; charset=${charset ?? "windows-1252"}`,
+      "Content-Type": contentType,
+      "Cache-Control": "public, max-age=3600, stale-while-revalidate=86400",
     },
   });
 }
