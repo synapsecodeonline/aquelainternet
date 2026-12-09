@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
-import { diskCache } from "@/lib/disk-cache";
-import { archiveOrgLimited, recordArchiveOrgResult } from "@/lib/wayback";
+import { getFrame, setFrame } from "@/lib/frame-store";
+import { archiveOrgLimited, arquivoPtLimited, detectCharset, fetchArquivoPtUrl, recordArchiveOrgResult, recordArquivoPtResult } from "@/lib/wayback";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -54,22 +54,17 @@ async function fetchArquivoPtFallback(waybackUrl: string): Promise<Response | nu
     .replace(/^(https?):\/\/([^/:]+):80(\/|$)/i, "$1://$2$3")
     .replace(/^(https?):\/\/([^/:]+):443(\/|$)/i, "$1://$2$3");
   const arquivoUrl = `https://arquivo.pt/noFrame/replay/${ts}/${original}`;
+  if (arquivoPtLimited()) return null; // circuito aberto — não conta falha
 
-  // arquivo.pt é instável — 2 tentativas antes de desistir
+  // arquivo.pt é instável — 2 tentativas; o circuito compartilhado
+  // (fetchArquivoPtUrl) pula o serviço quando ele está se recuperando
+  let answered = false;
   for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const res = await fetch(arquivoUrl, {
-        headers: { "User-Agent": UA, Accept: "text/html,*/*" },
-        signal: AbortSignal.timeout(25000),
-        redirect: "follow",
-      });
-      if (!res.ok) {
-        if (attempt === 0) {
-          await new Promise((r) => setTimeout(r, 1000));
-          continue;
-        }
-        return null;
-      }
+    const res = await fetchArquivoPtUrl(arquivoUrl, 25000);
+    if (res && res.status !== 429 && res.status < 500) {
+      answered = true;
+      recordArquivoPtResult(true); // respondeu — fecha o circuito
+      if (!res.ok) return null; // 4xx definitivo — captura não existe
       // arquivo.pt serve a captura mais próxima — rejeita se for de
       // outra época (ex.: pediu 2014 e só existe captura de 2005)
       const got = /noFrame\/replay\/(\d{14})\//.exec(res.url)?.[1];
@@ -77,67 +72,16 @@ async function fetchArquivoPtFallback(waybackUrl: string): Promise<Response | nu
         return null;
       }
       return res;
-    } catch {
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 1000));
     }
+    if (attempt === 0) await new Promise((r) => setTimeout(r, 1000));
   }
+  recordArquivoPtResult(answered);
   return null;
 }
 
-// Cache de respostas de frame — snapshots são imutáveis, então o HTML
-// pode ser servido do cache sem bater no archive.org (que responde 429
-// quando o IP acumula requests). Cap generoso p/ VPS com pouca RAM.
-interface FrameCacheEntry {
-  body: Uint8Array;
-  contentType: string;
-  ts: number;
-}
-const frameCache = new Map<string, FrameCacheEntry>();
-const FRAME_CACHE_TTL = 7 * 24 * 60 * 60 * 1000; // 7 dias
-const FRAME_CACHE_MAX = 300;
-// Camada persistente em /app/data/frames — snapshots são imutáveis e o
-// archive.org limita IPs de datacenter; sobrevive a restart do container.
-const DISK_FRAME_TTL = 30 * 24 * 60 * 60 * 1000; // 30 dias
-const DISK_FRAME_MAX_BYTES = 3_000_000;
-
-interface DiskFrame {
-  bodyB64: string;
-  contentType: string;
-  ts: number;
-}
-
-function frameCacheGet(key: string): FrameCacheEntry | null {
-  const e = frameCache.get(key);
-  if (e) {
-    if (Date.now() - e.ts <= FRAME_CACHE_TTL) return e;
-    frameCache.delete(key);
-  }
-  const disk = diskCache().get("frames", key, DISK_FRAME_TTL) as DiskFrame | undefined;
-  if (!disk?.bodyB64 || !disk.contentType) return null;
-  try {
-    const body = Uint8Array.from(Buffer.from(disk.bodyB64, "base64"));
-    const entry: FrameCacheEntry = { body, contentType: disk.contentType, ts: disk.ts };
-    frameCache.set(key, entry);
-    return entry;
-  } catch {
-    return null;
-  }
-}
-
-function frameCacheSet(key: string, entry: FrameCacheEntry): void {
-  frameCache.set(key, entry);
-  if (frameCache.size > FRAME_CACHE_MAX) {
-    const oldest = frameCache.keys().next().value;
-    if (oldest) frameCache.delete(oldest);
-  }
-  if (entry.body.length <= DISK_FRAME_MAX_BYTES) {
-    diskCache().set("frames", key, {
-      bodyB64: Buffer.from(entry.body).toString("base64"),
-      contentType: entry.contentType,
-      ts: entry.ts,
-    } satisfies DiskFrame);
-  }
-}
+// Cache de frames compartilhado (memória + /app/data/frames via
+// lib/frame-store) — /api/day também grava aqui no prefetch, então o
+// iframe do card sai do cache sem novo fetch upstream.
 
 // Semáforo: no máximo MAX_CONCURRENT buscas upstream simultâneas.
 // Uma página com 10 cards dispara 10 iframes → sem limite isso vira
@@ -194,7 +138,7 @@ export async function GET(request: Request) {
   }
 
   const cacheKey = target.toString();
-  const cached = frameCacheGet(cacheKey);
+  const cached = getFrame(cacheKey);
   if (cached) {
     return new NextResponse(cached.body as unknown as BodyInit, {
       headers: {
@@ -249,7 +193,7 @@ export async function GET(request: Request) {
         : meta + html;
     }
     const body = new TextEncoder().encode(out);
-    frameCacheSet(cacheKey, { body, contentType: "text/html; charset=utf-8", ts: Date.now() });
+    setFrame(cacheKey, body, "text/html; charset=utf-8");
     return new NextResponse(body, {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
@@ -299,30 +243,8 @@ export async function GET(request: Request) {
 
   // O archive.org serve "text/html" sem charset — sem declarar o encoding
   // real da página, o browser assume UTF-8 e quebra acentos de sites
-  // latin1/windows-1252. Detecta do <meta> (1ª declaração vence, como no
-  // browser) e usa windows-1252 como default (padrão HTML5 p/ text/html).
-  const bom =
-    headBytes[0] === 0xef && headBytes[1] === 0xbb && headBytes[2] === 0xbf
-      ? "utf-8"
-      : headBytes[0] === 0xff && headBytes[1] === 0xfe
-        ? "utf-16le"
-        : headBytes[0] === 0xfe && headBytes[1] === 0xff
-          ? "utf-16be"
-          : null;
-  let charset = bom;
-  if (!charset) {
-    const m = /<meta[^>]+charset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)/i.exec(scanned);
-    const label = m?.[1];
-    if (label) {
-      try {
-        new TextDecoder(label); // valida que é um encoding conhecido
-        charset = label;
-      } catch {
-        charset = null;
-      }
-    }
-  }
-  const contentType = `text/html; charset=${charset ?? "windows-1252"}`;
+  // latin1/windows-1252 (detecção compartilhada com o prefetch em wayback.ts)
+  const contentType = `text/html; charset=${detectCharset(headBytes, scanned)}`;
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -356,7 +278,7 @@ export async function GET(request: Request) {
           body.set(c, off);
           off += c.length;
         }
-        frameCacheSet(cacheKey, { body, contentType, ts: Date.now() });
+        setFrame(cacheKey, body, contentType);
       } catch (e) {
         controller.error(e);
       } finally {

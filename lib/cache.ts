@@ -1,6 +1,14 @@
 import { getSnapshotRows, upsertSnapshotRows, type SnapshotRow as DbRow } from "./store";
 import { sitesForDate, type SiteEntry } from "./sites";
-import { findSnapshot, fetchRawHtml, isJunkPage } from "./wayback";
+import {
+  decodeHtmlBytes,
+  fetchFrameHtml,
+  fetchRawHtml,
+  iframeUrl,
+  isJunkPage,
+  findSnapshot,
+} from "./wayback";
+import { setFrame } from "./frame-store";
 import { extractCardHeadline } from "./parse-headline";
 import type { DayResult, SnapshotRecord } from "@/types";
 
@@ -44,9 +52,17 @@ async function fetchFromWayback(site: SiteEntry, date: string): Promise<Snapshot
   const snap = await findSnapshot(site.url, date);
   if (!snap) return base;
 
-  // Baixa o HTML bruto uma vez: extrai manchete e rejeita páginas sem conteúdo real
-  // (domínio estacionado, erro do Wayback, HTML vazio)
-  const html = await fetchRawHtml(snap, `http://${site.url}/`).catch(() => null);
+  // Uma request `if_` entrega o HTML completo: extrai manchete/junk E
+  // já aquece o cache de frames — o iframe do card não refaz fetch
+  // upstream (archive.org limita IPs de datacenter; cada request conta).
+  const frame = await fetchFrameHtml(snap).catch(() => null);
+  let html: string | null;
+  if (frame) {
+    setFrame(new URL(iframeUrl(snap.snapshotUrl)).toString(), frame.body, frame.contentType);
+    html = decodeHtmlBytes(frame.body);
+  } else {
+    html = await fetchRawHtml(snap, `http://${site.url}/`).catch(() => null);
+  }
   const junk = html ? isJunkPage(html) : false;
   const headline = html && !junk ? extractCardHeadline(html, site.name) : null;
 

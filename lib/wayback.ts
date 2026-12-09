@@ -56,6 +56,56 @@ export function recordArchiveOrgResult(directOk: boolean): void {
   }
 }
 
+// Circuit breaker do arquivo.pt — mesmo padrão: timeouts de conexão em
+// sequência abrem o circuito e as consultas pulam o arquivo.pt (cada
+// tentativa custa até 25s; sem isso uma data fria somava minutos).
+const ARQ_CIRCUIT = ((globalThis as Record<string, unknown>).__arqCircuit ??= {
+  fails: 0,
+  openUntil: 0,
+}) as { fails: number; openUntil: number };
+const ARQ_THRESHOLD = 3;
+const ARQ_COOLDOWN_MS = 5 * 60 * 1000;
+
+export function arquivoPtLimited(): boolean {
+  return Date.now() < ARQ_CIRCUIT.openUntil;
+}
+
+export function recordArquivoPtResult(answered: boolean): void {
+  if (answered) {
+    ARQ_CIRCUIT.fails = 0;
+    ARQ_CIRCUIT.openUntil = 0;
+    return;
+  }
+  ARQ_CIRCUIT.fails += 1;
+  if (ARQ_CIRCUIT.fails >= ARQ_THRESHOLD) {
+    ARQ_CIRCUIT.openUntil = Date.now() + ARQ_COOLDOWN_MS;
+  }
+}
+
+/** Fetch ao arquivo.pt com gate de circuito — retorna null imediato
+ *  quando o serviço está limitado (sem gastar timeout). */
+export async function fetchArquivoPtUrl(
+  url: string,
+  timeoutMs = 18000
+): Promise<Response | null> {
+  if (arquivoPtLimited()) return null;
+  try {
+    return await fetch(url, {
+      headers: { "User-Agent": UA },
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: "follow",
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** Resposta definitiva do arquivo.pt (qualquer status <500 exceto 429)
+ *  prova que o serviço respondeu — alimenta o circuito. */
+function arquivoAnswered(res: Response | null): boolean {
+  return !!res && res.status !== 429 && res.status < 500;
+}
+
 function getCacheKey(url: string): string {
   // Hash simples (djb2) — funciona em Node e browser
   let hash = 5381;
@@ -189,15 +239,76 @@ async function fetchWithTimeout(url: string, init?: RequestInit): Promise<Respon
   return null;
 }
 
-/** Fallback: arquivo.pt (arquivo web português) quando archive.org falha.
- *  Tem CDX próprio compatível: /wayback/cdx?url=&from=&to=&limit=.
- *  Resposta em JSON-lines: "urlkey timestamp {json-meta}" — consulta
- *  janela de ±3 dias e ordena: captura do dia exato primeiro, depois a
- *  mais próxima (snapshots fora do dia ganham selo "Fora da data"). */
-async function fetchArquivoPt(host: string, date: string, limit: number): Promise<CdxHit[]> {
+/** Todas as capturas de um host no arquivo.pt via TimeMap (RFC 7089) —
+ *  UMA request retorna o histórico completo (desde 1996 p/ .com.br),
+ *  cacheado por host. Muito mais eficiente que uma query CDX por data:
+ *  o arquivo.pt é instável e cada query extra é uma chance de timeout. */
+interface ArqCapture {
+  timestamp: string; // YYYYMMDDHHMMSS
+  url: string;
+}
+
+async function arquivoTimemap(host: string): Promise<ArqCapture[]> {
+  if (arquivoPtLimited()) return []; // circuito aberto — não conta falha
+  const cacheKey = getCacheKey(`arq-timemap:${host}`);
+  const cached = getCached<ArqCapture[]>(cacheKey);
+  if (cached) return cached;
+
+  const api =
+    `https://arquivo.pt/wayback/timemap/link/` +
+    encodeURIComponent(`http://${host}/`);
+  // arquivo.pt é instável — 2 tentativas antes de desistir
+  let text = "";
+  let answered = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await fetchArquivoPtUrl(api, 18000);
+    if (arquivoAnswered(res)) {
+      answered = true;
+      if (res!.ok) {
+        text = await res!.text().catch(() => "");
+      }
+      break; // resposta definitiva (mesmo 4xx) — não retenta
+    }
+    if (attempt === 0) await new Promise((r) => setTimeout(r, 1000));
+  }
+  recordArquivoPtResult(answered);
+  if (!text) return [];
+
+  // Formato link-format: <uri>; rel="memento"; datetime="..."
+  const seen = new Set<string>();
+  const out: ArqCapture[] = [];
+  for (const line of text.split("\n")) {
+    const lt = line.indexOf("<");
+    const gt = line.indexOf(">");
+    if (lt < 0 || gt < 0) continue;
+    const uri = line.slice(lt + 1, gt);
+    const attrs = line.slice(gt + 1);
+    if (!/rel="memento"/.test(attrs)) continue;
+    const m = /\/wayback\/(\d{14})[^/]*\/(.+)$/.exec(uri);
+    if (!m || seen.has(m[1])) continue;
+    seen.add(m[1]);
+    let original = m[2];
+    try {
+      original = decodeURIComponent(original);
+    } catch {
+      // já decodificado
+    }
+    out.push({ timestamp: m[1], url: original });
+  }
+  if (out.length) setCached(cacheKey, out);
+  return out;
+}
+
+/** Fallback CDX (range ±3 dias) — usado quando o timemap falha.
+ *  Resposta JSON-lines: "urlkey timestamp {json-meta}". */
+async function fetchArquivoPtCdx(
+  host: string,
+  date: string,
+  limit: number
+): Promise<CdxHit[]> {
+  if (arquivoPtLimited()) return [];
   try {
     const d = date.replace(/-/g, "");
-    const day = Number(d);
     const from = new Date(Date.parse(`${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}T00:00:00Z`) - 3 * 86400000)
       .toISOString().slice(0, 10).replace(/-/g, "");
     const to = new Date(Date.parse(`${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}T00:00:00Z`) + 3 * 86400000)
@@ -205,21 +316,20 @@ async function fetchArquivoPt(host: string, date: string, limit: number): Promis
     const api =
       `https://arquivo.pt/wayback/cdx?url=${encodeURIComponent(host)}` +
       `&from=${from}&to=${to}&limit=${limit * 4}`;
-    // arquivo.pt é instável — 2 tentativas antes de desistir
     let text = "";
+    let answered = false;
     for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const res = await fetch(api, {
-          headers: { "User-Agent": UA },
-          signal: AbortSignal.timeout(20000),
-        });
-        if (!res.ok) continue;
-        text = await res.text();
+      const res = await fetchArquivoPtUrl(api, 15000);
+      if (arquivoAnswered(res)) {
+        answered = true;
+        if (res!.ok) {
+          text = await res!.text().catch(() => "");
+        }
         break;
-      } catch {
-        if (attempt === 0) await new Promise((r) => setTimeout(r, 1000));
       }
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 1000));
     }
+    recordArquivoPtResult(answered);
     if (!text) return [];
     const hits: CdxHit[] = [];
     for (const line of text.split("\n")) {
@@ -242,12 +352,45 @@ async function fetchArquivoPt(host: string, date: string, limit: number): Promis
         snapshotUrl: `https://arquivo.pt/wayback/${timestamp}/${meta.url}`,
       });
     }
-    // exato primeiro, depois mais próximo do dia pedido
-    hits.sort((a, b) => {
-      const da = a.timestamp.startsWith(d) ? 0 : Math.abs(Number(a.timestamp.slice(0, 8)) - day);
-      const db = b.timestamp.startsWith(d) ? 0 : Math.abs(Number(b.timestamp.slice(0, 8)) - day);
-      return da - db;
-    });
+    return hits;
+  } catch {
+    return [];
+  }
+}
+
+/** Fallback: arquivo.pt (arquivo web português) quando archive.org falha.
+ *  Timemap primeiro (todas as capturas do host numa request, cacheado);
+ *  CDX range ±3 dias como reserva. Ordena: captura do dia exato primeiro,
+ *  depois a mais próxima (snapshots fora do dia ganham selo "Fora da data"). */
+async function fetchArquivoPt(host: string, date: string, limit: number): Promise<CdxHit[]> {
+  try {
+    const d = date.replace(/-/g, "");
+    const targetT = Date.parse(
+      `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}T00:00:00Z`
+    );
+    const diffDays = (ts: string) =>
+      Math.abs(
+        Date.parse(
+          `${ts.slice(0, 4)}-${ts.slice(4, 6)}-${ts.slice(6, 8)}T00:00:00Z`
+        ) - targetT
+      ) / 86400000;
+
+    let hits: CdxHit[] = (await arquivoTimemap(host)).map((c) => ({
+      timestamp: c.timestamp,
+      original: c.url,
+      status: "200",
+      digest: "",
+      snapshotUrl: `https://arquivo.pt/wayback/${c.timestamp}/${c.url}`,
+    }));
+    if (hits.length === 0) {
+      hits = await fetchArquivoPtCdx(host, date, limit * 4);
+    }
+
+    // só capturas a até ±3 dias — timemap retorna o histórico inteiro e
+    // uma captura de outra época não representa "o site naquele dia"
+    hits = hits.filter((h) => diffDays(h.timestamp) <= 3);
+    // mais próxima primeiro (exato = diff 0)
+    hits.sort((a, b) => diffDays(a.timestamp) - diffDays(b.timestamp));
     return hits.slice(0, limit);
   } catch {
     return [];
@@ -447,7 +590,7 @@ function concatBytes(chunks: Uint8Array[], total: number): Uint8Array {
  * (geoCities, UOL anos 2000) são majoritariamente windows-1252/latin1 —
  * decodificar como UTF-8 gera mojibake ("conte�do") nas manchetes.
  */
-function decodeHtmlBytes(buf: Uint8Array): string {
+export function decodeHtmlBytes(buf: Uint8Array): string {
   const head = new TextDecoder("latin1").decode(buf.subarray(0, Math.min(buf.length, 8192)));
   const declared = /charset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)/i.exec(head)?.[1]?.toLowerCase() ?? "";
 
@@ -535,6 +678,96 @@ export async function fetchRawHtml(
   const html = decodeHtmlBytes(concatBytes(chunks, total)) || null;
   if (html) setCached(cacheKey, html);
   return html;
+}
+
+/** Charset de uma página arquivada: BOM → <meta charset> (1ª declaração
+ *  vence, como no browser) → windows-1252 (padrão HTML5 p/ text/html).
+ *  headText é o início do documento decodificado em latin1 (1 byte = 1 char). */
+export function detectCharset(headBytes: Uint8Array, headText: string): string {
+  const bom =
+    headBytes[0] === 0xef && headBytes[1] === 0xbb && headBytes[2] === 0xbf
+      ? "utf-8"
+      : headBytes[0] === 0xff && headBytes[1] === 0xfe
+        ? "utf-16le"
+        : headBytes[0] === 0xfe && headBytes[1] === 0xff
+          ? "utf-16be"
+          : null;
+  if (bom) return bom;
+  const m = /<meta[^>]+charset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)/i.exec(headText);
+  const label = m?.[1];
+  if (label) {
+    try {
+      new TextDecoder(label); // valida que é um encoding conhecido
+      return label;
+    } catch {
+      // cai no default
+    }
+  }
+  return "windows-1252";
+}
+
+export interface FrameHtml {
+  body: Uint8Array;
+  contentType: string;
+}
+
+const FRAME_MAX_BYTES = 8_000_000;
+
+/** HTML completo do snapshot pronto p/ iframe (`if_`), com fallback
+ *  arquivo.pt quando o circuito está aberto. Usado pelo prefetch de
+ *  /api/day para aquecer o cache de frames — o card não precisa de
+ *  novo fetch upstream. */
+export async function fetchFrameHtml(
+  snapshot: WaybackSnapshot
+): Promise<FrameHtml | null> {
+  const frameUrl = iframeUrl(snapshot.snapshotUrl);
+  const urls: string[] = [];
+  if (frameUrl.includes("arquivo.pt")) {
+    if (!arquivoPtLimited()) {
+      // /wayback/ devolve a UI de replay; noFrame/replay é o HTML cru
+      urls.push(frameUrl.replace(/\/wayback\//, "/noFrame/replay/"));
+    }
+  } else {
+    if (archiveOrgLimited() && !arquivoPtLimited()) {
+      const alt = arquivoPtRawFor(frameUrl);
+      if (alt) urls.push(alt);
+    }
+    urls.push(frameUrl);
+  }
+
+  const snapDay = snapshot.timestamp.slice(0, 8);
+  for (const u of urls) {
+    const res = await fetchWithTimeout(u);
+    if (!res || !res.ok) continue;
+    // arquivo.pt serve a captura mais próxima — rejeita se for de outra época
+    if (u.includes("arquivo.pt")) {
+      const got = /noFrame\/replay\/(\d{14})\//.exec(res.url)?.[1];
+      if (got && Math.abs(Number(got.slice(0, 8)) - Number(snapDay)) > 7) continue;
+    }
+    const buf = await res.arrayBuffer().catch(() => null);
+    if (!buf || buf.byteLength === 0 || buf.byteLength > FRAME_MAX_BYTES) continue;
+    const raw = new Uint8Array(buf);
+    const headText = new TextDecoder("windows-1252").decode(
+      raw.subarray(0, Math.min(raw.length, 300_000))
+    );
+    const contentType = `text/html; charset=${detectCharset(raw, headText)}`;
+    // Mesma injeção de viewport do /api/frame — frames servidos do cache
+    // de prefetch precisam renderizar igual aos buscados sob demanda
+    let body = raw;
+    if (!/<meta[^>]+name\s*=\s*["']?viewport["']?/i.test(headText)) {
+      const meta = '<meta name="viewport" content="width=980, initial-scale=1">';
+      const headOpen = /<head(?:\s[^>]*)?>/i.exec(headText);
+      const pos = headOpen ? headOpen.index + headOpen[0].length : 0;
+      const metaBytes = new TextEncoder().encode(meta);
+      const out = new Uint8Array(body.length + metaBytes.length);
+      out.set(body.subarray(0, pos), 0);
+      out.set(metaBytes, pos);
+      out.set(body.subarray(pos), pos + metaBytes.length);
+      body = out;
+    }
+    return { body, contentType };
+  }
+  return null;
 }
 
 /**
