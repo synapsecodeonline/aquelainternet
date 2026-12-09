@@ -206,14 +206,23 @@ Formato do card (story e feed):
      `null`/vazios **não** são cacheados (falha transitória não envenena);
    - **Retry com backoff** (3 tentativas, 2s/4s) em conn refused/timeout/
      429/5xx;
-   - **Fallback arquivo.pt** — quando o CDX do archive.org falha, consulta
-     o CDX do arquivo web português (`/wayback/cdx?url=&from=&to=`,
-     janela ±3 dias) e usa o snapshot de `arquivo.pt/wayback/` ordenado
-     por proximidade do dia;
+   - **Fallback arquivo.pt via TimeMap** (RFC 7089) — quando o archive.org
+     falha ou o circuito abre, `timemap/link/<url>` retorna TODAS as
+     capturas do host numa request (cacheadas por host); janela ±3 dias,
+     captura mais próxima primeiro. CDX range como reserva;
+   - **Circuit breakers duplos** — archive.org E arquivo.pt têm circuito
+     próprio (3 falhas → 5min pausado, sonda automática de recuperação);
+     quando o archive.org está limitado, arquivo.pt assume primeiro e
+     vice-versa;
+   - **Prefetch de frames** — `/api/day` baixa o HTML completo (`if_`)
+     uma vez por site: serve p/ manchete/junk E já grava no cache de
+     frames (`lib/frame-store`), então o iframe do card não faz novo
+     fetch upstream — corta ~50% das requests e torna cards instantâneos;
    - **Proxies públicos** (allorigins, corsproxy, codetabs) como último
      recurso para CDX e HTML na descoberta de snapshots.
-3. **HTML bruto** (`id_`) baixado uma vez por candidato (limitado aos
-   primeiros 300KB), decodificado **pelo charset declarado na página**
+3. **HTML do snapshot** (`if_`, página completa) baixado uma vez por
+   candidato — usado para manchete/junk E pré-aquecimento do cache de
+   frames; decodificado **pelo charset declarado na página**
    (UTF-8 / windows-1252 / latin1 — corrige mojibake "conte�do" em
    acervos antigos) e validado: tamanho mínimo, blacklist de páginas
    estacionadas/erro do Wayback.
@@ -418,9 +427,9 @@ prompt-*.md             especificação original do projeto (raiz)
 - [x] Cards de share com URL data+domínio/`ts` exato em todas as telas
 - [x] Correção de charset (mojibake) no HTML arquivado — extração E exibição
   no `/api/frame` (detecção de `<meta charset>` + BOM, default windows-1252)
-- [x] Resiliência a rate limit do archive.org: cache CDX 24h, retry,
-  fallback arquivo.pt (CDX p/ descoberta, `noFrame/replay` p/ frames) e
-  proxies públicos na descoberta
+- [x] Resiliência a rate limit: cache persistente em disco, retry,
+  circuit breakers duplos (archive.org + arquivo.pt), arquivo.pt via
+  TimeMap, prefetch de frames no `/api/day` e proxies na descoberta
 - [x] `/api/frame` com streaming progressivo (cards renderizam antes do
   download completar)
 - [x] ~~Domínio próprio~~ — `aquelainternet.agitaweb.tech` na VPS (subdomínio do
