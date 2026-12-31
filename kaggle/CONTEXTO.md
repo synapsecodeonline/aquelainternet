@@ -55,7 +55,12 @@ Docker: `docker compose up --build` — Next standalone + volume `/app/data`.
 
 ## Como trabalhar neste repo via Kaggle
 
-1. `git clone https://github.com/synapsecodeonline/aquelainternet` (público).
+1. O notebook **clona o repo sozinho** em `/kaggle/working/aquelainternet` —
+   `git clone` anônimo → `GH_TOKEN` (Kaggle Secret) → tarball do
+   `codeload.github.com` (o GitHub às vezes responde 401 para git vinda
+   de IP de datacenter; o tarball não pede auth). Se falhar tudo,
+   cadastre o secret `GH_TOKEN` (Add-ons → Secrets) e rode a célula 6
+   de novo.
 2. Para mudanças grandes, trabalhe numa branch e abra PR — ou gere um
    `git diff > melhorias.patch` para o Devin aplicar localmente.
 3. Valide SEMPRE com `npm run build` e `npm test` antes de commitar —
